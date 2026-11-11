@@ -67,7 +67,7 @@ import numpy as np
 from ...._installer import refuse_cache_path
 from ....common._private import channels
 from ....common.constants import Constants
-from ....common.launch_config import LaunchConfig
+from ....common.launch_config import LaunchConfig, check_replay_speed
 from ...core.i_port import IPort
 from ...core.io_node import IONode
 from ...core.o_port import OPort
@@ -565,6 +565,511 @@ class ReplayClock:
         """Forget the origin, so the next run anchors itself afresh."""
         with cls._lock:
             cls._origin_units = None
+
+
+class ReplayOrder:
+    """The order a replay faster than recorded emits its blocks in.
+
+    At speed 1 every replay core sleeps until its block is due, and the
+    clock keeps the streams in the order they were recorded in. At any
+    other speed nothing does: at 0 each core's thread emits as fast as
+    it can, so a stream with a few events ran out within milliseconds
+    while the master stream had seconds still to go, and two continuous
+    streams raced each other. Placement is not built for either -- an
+    event far ahead of its master piles up in a ``Sync``, one behind it
+    by more than the event margin is late, and a stream that is not the
+    master is labelled from whatever relation is newest.
+
+    So at any speed but 1, one block of the whole run is emitted at a
+    time, in the order of the recorded emission times across every
+    stream (D-BATCH-110), and the instant that block left its source in
+    the recording is what ``Sync`` unwraps stamps against
+    (``channels.unwrap_reference``). Process-wide, as :class:`ReplayClock`
+    is: one launch replays one run.
+
+    A core the pipeline did not register -- one built outside a
+    pipeline, or a run at speed 1 -- is not held back at all.
+    """
+
+    _lock = threading.Lock()
+    #: Per registered core: ``(t_emit, rank)`` of its next block.
+    _next: dict = {}
+    #: Per registered core: the condition it waits for its turn on.
+    _turns: dict = {}
+    #: The pipeline's frames in flight, which a fast replay waits on.
+    _flight: Optional["InFlight"] = None
+    #: The block being emitted, as an instant on the replay's clock.
+    _instant: Optional[float] = None
+    #: Whether the pipeline has started every node. A core starts before
+    #: the nodes behind it, and a frame reaching a node not yet started
+    #: waits in its queue and is taken later, on the thread that starts
+    #: it -- read against whatever instant the replay has reached by
+    #: then. Measured: at a shrunk wrap, two of three markers late.
+    _started: bool = False
+
+    @classmethod
+    def begin(cls, cores, flight: Optional["InFlight"] = None) -> None:
+        """Order *cores* for this run, and read stamps against it.
+
+        Args:
+            cores: The realtime replay cores of the pipeline, in a fixed
+                order that breaks a tie between two equal emission
+                times.
+            flight: The pipeline's frames in flight, so a core waits
+                rather than queue frames faster than the pipeline takes
+                them. None waits for nothing.
+        """
+        with cls._lock:
+            cls._wake_all()
+            cls._next = {}
+            cls._turns = {}
+            for rank, core in enumerate(cores):
+                if core._blocks:
+                    key = id(core)
+                    cls._next[key] = (float(core._blocks[0][2]), rank)
+                    cls._turns[key] = threading.Condition(cls._lock)
+            cls._flight = flight
+            cls._instant = None
+            cls._started = False
+        channels.set_unwrap_reference(cls.instant)
+
+    @classmethod
+    def release(cls) -> None:
+        """Let the first block go: every node of the pipeline is started."""
+        with cls._lock:
+            cls._started = True
+            cls._wake_all()
+
+    @classmethod
+    def end(cls, idle_only: bool = False) -> None:
+        """Stop ordering, wake every core still waiting, read the clock.
+
+        Args:
+            idle_only: End only an order no core is still in. What a
+                launch reset asks for (D-BATCH-111): ``configure()`` while
+                a fast replay runs leaves that replay alone rather than
+                cut it short, as it leaves one at speed 1 alone.
+        """
+        with cls._lock:
+            if idle_only and cls._next:
+                return
+            cls._wake_all()
+            cls._next = {}
+            cls._turns = {}
+            cls._flight = None
+            cls._instant = None
+            cls._started = False
+        channels.set_unwrap_reference(None)
+
+    @classmethod
+    def _wake_all(cls) -> None:
+        """Wake every waiting core. Call with the lock held."""
+        for turn in cls._turns.values():
+            turn.notify_all()
+
+    @classmethod
+    def instant(cls) -> Optional[float]:
+        """The instant stamps are read against, or None before any block.
+
+        Returns:
+            Seconds on the stamp clock's axis, shifted onto this run.
+        """
+        return cls._instant
+
+    @classmethod
+    def take(cls, core, index: int, running: Callable[[], bool]) -> bool:
+        """Wait until block *index* of *core* is the next of the run.
+
+        Then, before it is emitted, until the pipeline has room for it.
+
+        Args:
+            core: The replay core.
+            index: The block it is about to emit.
+            running: Whether the core is still running; a stopped core
+                stops waiting.
+
+        Returns:
+            True to emit the block, False if the core was stopped.
+        """
+        key = id(core)
+        with cls._lock:
+            turn = cls._turns.get(key)
+            if turn is None:
+                return running()
+            while True:
+                mine = cls._next.get(key)
+                if mine is None or cls._turns.get(key) is not turn:
+                    # Retired, or ended or begun again under it.
+                    return False
+                if cls._started and mine == min(cls._next.values()):
+                    break
+                if not running():
+                    return False
+                turn.wait(0.05)
+            t_emit = float(core._blocks[index][2])
+            flight = cls._flight
+            # The origin the core shifted its stamps by, captured when its
+            # schedule began, and not ReplayClock's: a reset of that one
+            # mid-run -- configure(), another pipeline's start -- would
+            # move this reference away from stamps already shifted.
+            origin = getattr(core, "_replay_origin", None)
+        if origin is None:
+            origin = ReplayClock.origin()
+        cls._instant = origin + t_emit
+        if flight is not None:
+            flight.wait_for_room(running)
+        return running()
+
+    @classmethod
+    def advance(cls, core, index: int) -> None:
+        """Block *index* of *core* has been emitted: pass the turn on.
+
+        Args:
+            core: The replay core.
+            index: The block it emitted.
+        """
+        key = id(core)
+        with cls._lock:
+            mine = cls._next.get(key)
+            if mine is None:
+                return
+            blocks = core._blocks
+            if index + 1 < len(blocks):
+                cls._next[key] = (float(blocks[index + 1][2]), mine[1])
+            else:
+                del cls._next[key]
+            cls._hand_on(key)
+        cls._clear_if_through()
+
+    @classmethod
+    def retire(cls, core) -> None:
+        """Take *core* out of the order, so nobody waits for it.
+
+        Args:
+            core: A replay core whose schedule has ended, however.
+        """
+        key = id(core)
+        with cls._lock:
+            if cls._next.pop(key, None) is not None:
+                cls._hand_on(key)
+        cls._clear_if_through()
+
+    @classmethod
+    def _clear_if_through(cls) -> None:
+        """Read the clock again once no core is left in the order.
+
+        However the run got there: its last block emitted, or every core
+        stopped -- ioiocore's monitor stops a failed run with its own
+        ``stop()``, which never reaches ``Pipeline.stop()``. Every stamp a
+        fast replay emits is unwrapped inside its turn, so nothing is
+        left to read against the replay's instant.
+        """
+        with cls._lock:
+            if cls._next or not cls._turns:
+                return
+            cls._turns = {}
+            cls._instant = None
+        channels.set_unwrap_reference(None)
+
+    @classmethod
+    def _hand_on(cls, previous) -> None:
+        """Wake the core whose turn it now is. Call with the lock held.
+
+        Args:
+            previous: The core that just moved, which needs no waking.
+        """
+        if not cls._next:
+            return
+        low = min(cls._next, key=cls._next.get)
+        if low != previous:
+            cls._turns[low].notify()
+
+
+class InFlight:
+    """The frames a pipeline's nodes have been handed and not finished.
+
+    What ``Pipeline.wait_until_replayed`` waits on, and what a replay
+    faster than recorded waits for room in. Counted rather than
+    inferred: a node with several inputs runs on a thread of its own,
+    so a frame can have been taken off its queue and still be on its way
+    through that node and everything that node feeds, with every queue
+    empty. Waiting for empty queues, or for counters that stopped
+    moving, said "done" in that window.
+
+    Every input port of every node counts what it is handed, and every
+    node counts the frames it has finished a cycle on, and a frame is in
+    flight from the one until the other. It reaches into ioiocore's
+    implementation objects to do so, as ``Node`` does to time a step:
+    the port's ``put`` and the node's ``_cycle``, wrapped per instance.
+    Only a pipeline under ``load_from`` is counted.
+    """
+
+    #: Frames queued at one node that can take them, above which a
+    #: replay faster than recorded stops emitting, and below which it
+    #: resumes. Far under ioiocore's backlog warning (1000) and error
+    #: (10000, which stops the run): a 131 s BCI Core run replayed at
+    #: speed 0 into a Router queued it faster than the Router took it.
+    HIGH = 256
+    LOW = 64
+
+    #: How long a replay waits for a node that has stopped taking
+    #: frames before it emits regardless, in seconds.
+    STALL_S = 1.0
+
+    def __init__(self) -> None:
+        """Count nothing yet."""
+        self._lock = threading.Lock()
+        self._handed = 0
+        self._finished = 0
+        #: ``(imp, ports)`` of every node counted.
+        self._nodes: list = []
+        #: Whether every node with an input port could be counted.
+        self.complete = True
+        #: Where a stalled node is reported, once per run; set by the
+        #: pipeline to its own log.
+        self.log: Optional[Callable] = None
+        self._stall_reported = False
+
+    def instrument(self, nodes) -> None:
+        """Count every frame handed to, and finished by, *nodes*.
+
+        Called at every start, after the queues were cleared and before
+        any node runs, so the counts start at zero with nothing queued.
+        A node counted before is counted again by this object rather
+        than wrapped twice.
+
+        A chain is never counted itself, only its internal nodes, at any
+        depth: ioiocore's ``IChainImp`` *shares* its first node's input
+        ports and has no cycle of its own, so counting it would either
+        find nothing to wrap or count those ports twice -- and a queue
+        counted twice makes :meth:`settled` come early. Every sink and
+        widget the pipeline builds is such a chain.
+
+        Args:
+            nodes: The nodes of the pipeline; chains are expanded here.
+        """
+        with self._lock:
+            self._handed = 0
+            self._finished = 0
+        self._nodes = []
+        self.complete = True
+        self._stall_reported = False
+        seen: set = set()
+        ports_seen: set = set()
+        pending = list(nodes)
+        while pending:
+            node = pending.pop(0)
+            # Each once: a node counted twice would count its queue
+            # twice, and "settled" would come early.
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            imp = getattr(node, "_imp", None)
+            internal = getattr(node, "internal_nodes", None) or getattr(
+                imp, "_internal_nodes", None
+            )
+            if internal:
+                pending.extend(internal)
+                continue
+            if not callable(getattr(node, "get_input_port", None)):
+                continue
+            ports = getattr(imp, "_input_ports", None)
+            if not isinstance(ports, dict) or not callable(
+                getattr(imp, "_cycle", None)
+            ):
+                self.complete = False
+                continue
+            own = [
+                port for port in ports.values() if id(port) not in ports_seen
+            ]
+            ports_seen.update(id(port) for port in own)
+            self._wrap(imp, own)
+            self._nodes.append((imp, own))
+
+    def _wrap(self, imp, ports: list) -> None:
+        """Count at one node's ports and on its cycle.
+
+        Args:
+            imp: The node's ioiocore implementation.
+            ports: Its input ports.
+        """
+        inner_cycle = getattr(imp, "_gpype_cycle", None)
+        if inner_cycle is None:
+            inner_cycle = imp._cycle
+            imp._gpype_cycle = inner_cycle
+
+        def counted_cycle(data=None, _inner=inner_cycle, _flight=self):
+            # Counted before the cycle: a placing node adds a frame for
+            # each sparse port it fills, which arrived on no port.
+            count = len(data) if data else 0
+            try:
+                _inner(data)
+            finally:
+                if count:
+                    _flight._finish(count)
+
+        imp._cycle = counted_cycle
+        sync = Constants.Timing.SYNC
+        for port in ports:
+            inner_put = getattr(port, "_gpype_put", None)
+            if inner_put is None:
+                inner_put = port.put
+                port._gpype_put = inner_put
+
+            def counted_put(data, _inner=inner_put, _port=port, _flight=self):
+                # None on a synchronous port is refused by the port, so
+                # it was never handed.
+                if data is not None or _port.timing != sync:
+                    _flight._hand()
+                return _inner(data)
+
+            port.put = counted_put
+
+    def _hand(self) -> None:
+        """One frame handed to a port."""
+        with self._lock:
+            self._handed += 1
+
+    def _finish(self, count: int) -> None:
+        """*count* frames finished a cycle."""
+        with self._lock:
+            self._finished += count
+
+    def handed(self) -> int:
+        """Frames handed to a port since the run started.
+
+        Returns:
+            The count.
+        """
+        with self._lock:
+            return self._handed
+
+    def pending(self) -> int:
+        """Frames handed and not finished: queued, or being processed.
+
+        Returns:
+            The count.
+        """
+        with self._lock:
+            return self._handed - self._finished
+
+    def _scan(self) -> tuple:
+        """What is queued, and at a node that can take it.
+
+        A frame can wait for good: a node with two synchronous inputs
+        runs only when both hold one, so the last frames of the longer
+        stream stay queued once the shorter has ended, as they do live.
+        Such a frame is neither pressure nor something to wait for.
+
+        Returns:
+            ``(queued, pressure, runnable)``: frames queued anywhere,
+            the most queued at one node that could run, and whether any
+            node could.
+        """
+        queued = 0
+        pressure = 0
+        runnable = False
+        for imp, ports in self._nodes:
+            backlogs = [port.backlog() for port in ports]
+            total = sum(backlogs)
+            if not total:
+                continue
+            queued += total
+            if self._can_run(imp, ports, backlogs):
+                runnable = True
+                pressure = max(pressure, total)
+        return queued, pressure, runnable
+
+    @staticmethod
+    def _can_run(imp, ports: list, backlogs: list) -> bool:
+        """Whether a node could cycle on what it holds.
+
+        The rule ioiocore's ``INodeImp._try_get_data`` applies: no first
+        cycle before every port has a context; then any sparse port with
+        a frame, or every synchronous port with one.
+
+        Args:
+            imp: The node's ioiocore implementation.
+            ports: Its input ports.
+            backlogs: Frames queued at each.
+
+        Returns:
+            True if it could.
+        """
+        if imp.get_counter() == 0 and any(
+            getattr(port, "_context", None) is None for port in ports
+        ):
+            return False
+        sync = Constants.Timing.SYNC
+        timed = [
+            (port.timing == sync, held) for port, held in zip(ports, backlogs)
+        ]
+        if any(held for is_sync, held in timed if not is_sync):
+            return True
+        held_sync = [held for is_sync, held in timed if is_sync]
+        return bool(held_sync) and all(held_sync)
+
+    def settled(self) -> bool:
+        """Whether every frame handed to a node has left it for good.
+
+        Read in an order that can only err towards "not yet": the
+        finished count first, the queues next, the handed count last.
+
+        Returns:
+            True when no frame is being processed and no queued frame
+            can be.
+        """
+        with self._lock:
+            finished = self._finished
+        queued, _, runnable = self._scan()
+        with self._lock:
+            handed = self._handed
+        return not runnable and handed - queued - finished <= 0
+
+    def wait_for_room(self, running: Callable[[], bool]) -> None:
+        """Hold a fast replay while a node has more queued than it takes.
+
+        Args:
+            running: Whether the waiting core still runs.
+        """
+        if self.pending() <= self.HIGH:
+            return
+        _, pressure, _ = self._scan()
+        if pressure <= self.HIGH:
+            return
+        finished = self._finished
+        progress = time.monotonic()
+        while running():
+            time.sleep(0.001)
+            _, pressure, _ = self._scan()
+            if pressure <= self.LOW:
+                return
+            if self._finished != finished:
+                finished = self._finished
+                progress = time.monotonic()
+            elif time.monotonic() - progress > self.STALL_S:
+                # A node holding frames it never takes must not stop the
+                # replay; said once, and ioiocore's backlog monitor
+                # reports the queue as it grows.
+                self._report_stall(pressure)
+                return
+
+    def _report_stall(self, pressure: int) -> None:
+        """Say, once per run, that the replay stopped waiting for a node.
+
+        Args:
+            pressure: Frames queued at the node.
+        """
+        if self._stall_reported or self.log is None:
+            return
+        self._stall_reported = True
+        self.log(
+            f"a node has held {pressure} frame(s) for {self.STALL_S:g} s "
+            f"without taking one, so this replay goes on without waiting "
+            f"for it: its queue grows from here, and ioiocore stops the "
+            f"run if it reaches its backlog limit.",
+            type=Constants.LogTypes.WARNING,
+        )
 
 
 def shift_stamps(block: np.ndarray, columns, shift_units: int) -> None:
@@ -1205,26 +1710,37 @@ class _RawReplayCore(Source):
         Args:
             file_name: Path of the HDF5 file written by a tap.
             timing: Timing of the output port, from the recording.
-            speed: Replay speed relative to the recording. One is real
-                time; zero emits as fast as the machine allows, which is
-                for tests rather than for reproducing a run.
+            speed: Replay speed relative to the recording, from
+                ``LaunchConfig.replay_speed``. One is the recorded pace;
+                zero emits as fast as the pipeline takes the frames, and
+                four four times as fast as recorded. Every sample and
+                every event comes out the same at every speed: away
+                from 1 the pipeline orders the run's blocks across its
+                streams (``ReplayOrder``).
             **kwargs: Additional arguments for the parent source.
 
         Raises:
             ValueError: If the file carries no raw block table, i.e. it
-                is an ordinary recording rather than a raw stream.
+                is an ordinary recording rather than a raw stream, or
+                if *speed* is negative or not finite.
+            TypeError: If *speed* is not a number.
         """
+        speed = check_replay_speed(speed, "speed")
         meta, blocks = _read_raw_file(file_name)
         raw = meta[RAW_META_KEY]
 
         self._blocks = blocks
         self._raw = raw
         self._meta = meta
-        self._speed = float(speed)
+        self._speed = speed
         self._timing = timing
         self._position = 0
         self._exhausted = False
         self._reported_end = False
+        #: Set once the last recorded block has been emitted and its
+        #: cycle has returned; cleared by start() only, so a setup
+        #: running late on another thread cannot take it back.
+        self._replayed = threading.Event()
         self._file = None
         self._data_ds = None
         self._running = False
@@ -1295,6 +1811,27 @@ class _RawReplayCore(Source):
         return self._exhausted
 
     @property
+    def speed(self) -> float:
+        """The replay speed: 1 the recorded pace, 0 as fast as taken."""
+        return self._speed
+
+    def replayed(self, timeout: Optional[float] = 0.0) -> bool:
+        """Whether the last recorded block has been emitted.
+
+        Emitted meaning its cycle has returned: everything this core's
+        thread runs downstream of it has had it. What a node with
+        several inputs does with it on its own thread is the pipeline's
+        to answer (``Pipeline.wait_until_replayed``).
+
+        Args:
+            timeout: Seconds to wait for it; 0 asks, None waits.
+
+        Returns:
+            True once replayed, False if not within *timeout*.
+        """
+        return self._replayed.wait(timeout)
+
+    @property
     def mark(self) -> Optional[str]:
         """The entitlement mark the recording run wrote, if it had one.
 
@@ -1345,6 +1882,7 @@ class _RawReplayCore(Source):
         for key, name in (
             (Constants.Keys.DEVICE_SERIAL, "device_serial"),
             (Constants.Keys.CHANNEL_UNITS, "channel_units"),
+            (Constants.Keys.CHANNEL_TYPES, "channel_types"),
             (Constants.Keys.START_TIME, "start_time"),
             (Constants.Keys.SAMPLING_RATE_EXACT, "sampling_rate_exact"),
         ):
@@ -1388,6 +1926,7 @@ class _RawReplayCore(Source):
         self._data_ds = self._file.get("data") if self._blocks else None
         self._position = 0
         self._exhausted = False
+        self._replayed.clear()
 
         if self.EXECUTION_MODE == Constants.ExecutionMode.BATCH:
             Source.start(self)
@@ -1447,15 +1986,25 @@ class _RawReplayCore(Source):
                 f"stopped after {self._position} block(s): {error}",
                 type=Constants.LogTypes.ERROR,
             )
+        finally:
+            # However it ended, no other stream may wait for this one.
+            ReplayOrder.retire(self)
 
     def _run_schedule(self) -> None:
         """Emit each recorded block at its recorded offset."""
         if not self._blocks:
             self._mark_exhausted()
+            self._replayed.set()
             return
         origin = ReplayClock.origin()
+        # Kept for ReplayOrder: the instant a fast replay's stamps are
+        # read against is this origin plus a block's emission time.
+        self._replay_origin = origin
         shift = self._stamp_shift()
         speed = self._speed
+
+        def running() -> bool:
+            return self._running
 
         for index in range(len(self._blocks)):
             if not self._running:
@@ -1473,14 +2022,20 @@ class _RawReplayCore(Source):
                         if remaining <= 0:
                             break
                         time.sleep(min(remaining, 0.05))
-            if not self._running:
+            # Away from speed 1, the block's place in the whole run and
+            # room in the pipeline; at 1 this returns at once.
+            if not ReplayOrder.take(self, index, running):
                 return
-            block = self._read_block(int(offset), int(length))
-            shift_stamps(block, self._time_columns, shift)
-            self._position = index + 1
-            self.cycle({PORT_OUT: block})
+            try:
+                block = self._read_block(int(offset), int(length))
+                shift_stamps(block, self._time_columns, shift)
+                self._position = index + 1
+                self.cycle({PORT_OUT: block})
+            finally:
+                ReplayOrder.advance(self, index)
 
         self._mark_exhausted()
+        self._replayed.set()
 
     def _read_block(self, offset: int, length: int) -> np.ndarray:
         """Read one recorded frame.
@@ -1690,6 +2245,7 @@ def source_stage(
             _RawReplayCore(
                 file_name=entry["path"],
                 timing=timing,
+                speed=config.replay_speed,
                 name=f"{key}_replay",
             )
         ]

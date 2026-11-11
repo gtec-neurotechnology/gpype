@@ -15,10 +15,25 @@ stream_id:
              WS connection as a subscriber for a stream_id.  The broker
              pushes binary frames to it when push() is called.
 
+  TAP      – ``{"command": "tap", "stream_id": "..."}`` gives the
+             connection a copy of what that stream's *sender* writes:
+             every frame it PUTs, as sent, and its context. What the
+             server's receiving Link gets, for a recorder beside it
+             (gpype-runtime WP-43). Its own capability; see CAP_TAP.
+
   CLOCK    – a text-JSON probe ``{"command": "clock", "t0": ...}`` is
              answered on the same connection with this process's
              ``channels.stamp_clock()`` at receive and at send, and its
              epoch: the server's reference an edge syncs to (D-TIME-66).
+
+  EDGE     – ``{"command": "edge", "edge_id": ..., "instance": ...}``
+             says which edge process a connection belongs to. Only a
+             writer may say it (D-CORE-134).
+
+  CONTROL  – ``{"command": "control", ...}`` is sent, never accepted:
+             the server's pipeline forwards a control to the edge that
+             runs a node (``request_control``), and that connection's
+             ``control_result`` answers it (D-CORE-135).
 
 The broker is a process-wide singleton.  Link nodes call acquire() when
 they start and release() when they stop; the underlying WS server starts
@@ -37,6 +52,8 @@ import socket
 import sys
 import threading
 import time
+import uuid
+from concurrent import futures
 from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import urlparse
 
@@ -46,17 +63,20 @@ import websockets
 # The codec and the transport policy live at the package root, five
 # levels up: both are contracts with the runtime, not part of the node
 # layer.
-from ....._transport import ServerTls, endpoint_is_secure
+from ....._transport import MAX_MESSAGE_BYTES, ServerTls, endpoint_is_secure
 from ....._wire import (
     CLOCK_QUERY,
     decode,
     decode_attest,
     decode_clock,
     decode_context,
+    decode_control_result,
+    decode_edge,
     encode,
     encode_attest,
     encode_clock_reply,
     encode_context,
+    encode_control,
 )
 from .....common._private import channels
 from .. import threads
@@ -112,9 +132,19 @@ CAP_SUBSCRIBE = "subscribe"
 #: which closes the second and not the first.
 CAP_PUT = "put"
 
+#: Receiving a copy of what a stream's sender writes: its frames, as
+#: sent, and its context (``tap``). A subscriber reads what the *server*
+#: publishes -- sink streams and probes; a tap reads what an *edge* sends,
+#: which is the run's raw input and until now reached only the server's
+#: receiving Link. So it is not implied by ``subscribe`` or ``put``, and
+#: a viewer holding the reader token does not get it: only a token minted
+#: for it does. For a recorder the control plane runs beside the broker
+#: (gpype-runtime WP-43).
+CAP_TAP = "tap"
+
 #: What a connection may do when the deployment configured no tokens at
 #: all, which is every STANDALONE run and every LAN deployment to date.
-_ALL_CAPABILITIES = frozenset({CAP_SUBSCRIBE, CAP_PUT})
+_ALL_CAPABILITIES = frozenset({CAP_SUBSCRIBE, CAP_PUT, CAP_TAP})
 
 #: How long a connection has to present a token before the broker
 #: closes it, when this deployment requires one. Generous, because a
@@ -447,6 +477,12 @@ class WsBroker:
         self._subscribers: Dict[str, Set] = {}
         self._subscribers_lock: threading.Lock = threading.Lock()
 
+        #: stream_id -> connections tapping what its sender writes. Kept
+        #: apart from _subscribers, which hold what the server publishes:
+        #: one stream id can be both, and the two must never cross.
+        self._taps: Dict[str, Set] = {}
+        self._taps_lock: threading.Lock = threading.Lock()
+
         # stream_id -> last known port context (persists for late subscribers)
         self._contexts: Dict[str, dict] = {}
         self._contexts_lock: threading.Lock = threading.Lock()
@@ -490,8 +526,9 @@ class WsBroker:
         self._attest_inbox: Dict[Any, "queue.Queue"] = {}
         self._attest_lock: threading.Lock = threading.Lock()
 
-        # Set once any edge has connected. The server cannot challenge
-        # before there is somebody to challenge.
+        # Set once any edge has connected -- a connection that may write.
+        # The server cannot challenge before there is somebody to
+        # challenge.
         #
         # Latches for the life of the broker rather than tracking whether
         # anyone is *currently* connected. A restarted pipeline therefore
@@ -500,6 +537,17 @@ class WsBroker:
         # has no mailbox, so the caller gets an empty list and reports
         # "no edge to challenge" instead of a false pass.
         self._client_joined: threading.Event = threading.Event()
+
+        #: instance -> ``{"edge_id", "conns"}``: each edge process that
+        #: announced itself, with its connections in the order they
+        #: announced. A process opens one connection per Link, so an edge
+        #: is a set of connections rather than one (D-CORE-134).
+        self._edges: Dict[str, dict] = {}
+        #: request id -> ``{"state", "done", "reply", "lost"}`` for each
+        #: forwarded control awaiting its answer; ``state`` is the
+        #: connection it was sent on, the only one that may answer.
+        self._control_pending: Dict[str, dict] = {}
+        self._edges_lock: threading.Lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Ref-counting: acquire / release
@@ -573,6 +621,9 @@ class WsBroker:
     def wait_for_client(self, timeout: float) -> bool:
         """Block until at least one edge has connected.
 
+        An edge is a connection that may write: on a broker with tokens,
+        one that has authenticated with a writer's (D-ENT-107).
+
         The ordering here is the substance of C10 and it is awkward by
         nature: the server must not start its nodes before the verdict
         exists, because a sink writes its header at ``start()`` -- but
@@ -604,7 +655,8 @@ class WsBroker:
 
         Returns:
             A list of channels satisfying
-            ``gtec_attest.protocol.Channel``, one per live connection.
+            ``gtec_attest.protocol.Channel``, one per live connection
+            that may write.
         """
         from .client import WsAttestChannel
 
@@ -1126,7 +1178,11 @@ class WsBroker:
             ssl = self._tls.context() if self._tls else None
             if _EXCLUSIVE_OPTION is None:
                 self._server = await _ws_serve(
-                    self._handle_client, self._bind_hosts, port, ssl=ssl
+                    self._handle_client,
+                    self._bind_hosts,
+                    port,
+                    ssl=ssl,
+                    max_size=MAX_MESSAGE_BYTES,
                 )
             else:
                 self._server = await self._serve_exclusive(port, ssl)
@@ -1161,7 +1217,12 @@ class WsBroker:
         try:
             for sock in sockets:
                 servers.append(
-                    await _ws_serve(self._handle_client, sock=sock, ssl=ssl)
+                    await _ws_serve(
+                        self._handle_client,
+                        sock=sock,
+                        ssl=ssl,
+                        max_size=MAX_MESSAGE_BYTES,
+                    )
                 )
         except BaseException:
             for server in servers:
@@ -1288,16 +1349,10 @@ class WsBroker:
         }
 
         log.debug("WsBroker: client connected from %s", ws.remote_address)
-        # Register the mailbox before reading anything: a challenge sent
-        # the instant this connection appears must not fall on the floor.
-        # Not for a connection opened only to probe the clock. An edge
-        # opens that one before its Links connect, so counting it would
-        # let the server challenge a socket that carries no device, and
-        # find no edge at all once it has closed.
-        if not state["clock_only"]:
-            with self._attest_lock:
-                self._attest_inbox[ws] = queue.Queue()
-            self._client_joined.set()
+        # Before reading anything, where this connection may already
+        # write: a broker with no tokens grants everything at once. One
+        # with tokens counts it only once it authenticates (D-ENT-107).
+        self._join_attestation(ws, state)
 
         # An unauthenticated connection can do nothing, but it can sit
         # there holding a slot -- and on a socket with no other
@@ -1334,9 +1389,15 @@ class WsBroker:
                     conns = self._subscribers.get(sid)
                     if conns:
                         conns.discard(ws)
+            with self._taps_lock:
+                for sid in state.get("tapped", ()):
+                    conns = self._taps.get(sid)
+                    if conns:
+                        conns.discard(ws)
             self._release_sender(state)
             with self._attest_lock:
                 self._attest_inbox.pop(ws, None)
+            self._leave_edges(state)
             log.debug("WsBroker: client disconnected")
 
     async def _reap_unauthenticated(self, ws, state: dict) -> None:
@@ -1414,6 +1475,12 @@ class WsBroker:
                 # not have subscribed has nothing to stop.
                 if self._permits(state, CAP_SUBSCRIBE, "unsubscribe"):
                     self._handle_unsubscribe(msg, ws, subscribed)
+            elif cmd == "tap":
+                if self._permits(state, CAP_TAP, "tap"):
+                    self._handle_tap(msg, ws, state)
+            elif cmd == "untap":
+                if self._permits(state, CAP_TAP, "untap"):
+                    self._handle_untap(msg, ws, state)
             elif cmd == "context":
                 # A context describes a stream its sender is feeding, so
                 # it is a write, not a read: accepting one from a
@@ -1422,10 +1489,30 @@ class WsBroker:
                 if self._permits(state, CAP_PUT, "context"):
                     self._handle_context_from_edge(msg, state)
             elif cmd == "attest":
-                # Attestation is a challenge/response *about a device*,
-                # carried on whichever connection holds it, and it grants
-                # nothing on its own -- so it needs no capability.
-                self._handle_attest_message(message, ws)
+                # An answer about a device, which only a connection that
+                # feeds streams can hold: one that may not PUT is not an
+                # edge, and has no mailbox to answer into (D-ENT-107).
+                if self._permits(state, CAP_PUT, "attest"):
+                    self._handle_attest_message(message, ws)
+            elif cmd == "edge":
+                # A claim to be an edge, so only a writer may make it,
+                # as only a writer answers attestation: a reader that
+                # could would receive another edge's controls and could
+                # answer them (D-CORE-134).
+                if self._permits(state, CAP_PUT, "edge"):
+                    self._handle_edge(message, state)
+            elif cmd == "control_result":
+                if self._permits(state, CAP_PUT, "control_result"):
+                    self._handle_control_result(message, state)
+            elif cmd == "control":
+                # The broker sends controls on its own pipeline's behalf
+                # and accepts none: there is nothing to inject into.
+                self._warn_once(
+                    "control:inbound",
+                    f"Ignored a control command from {state['peer']}: the "
+                    f"broker sends controls to edges and accepts none. A "
+                    f"control reaches a node through the control plane.",
+                )
             elif cmd == "clock":
                 # No capability either, but an authenticated connection
                 # when tokens are configured: an answer before auth
@@ -1513,6 +1600,12 @@ class WsBroker:
                 return
             state["caps"] = granted
 
+        # A connection that may no longer write is no longer an edge.
+        if CAP_PUT not in state["caps"]:
+            self._leave_edges(state)
+        # Before the reply: the edge may be challenged the moment it is
+        # counted, and its answer needs the mailbox.
+        self._join_attestation(ws, state)
         await self._safe_send_text(
             ws,
             json.dumps(
@@ -1523,6 +1616,39 @@ class WsBroker:
                 }
             ),
         )
+
+    def _join_attestation(self, ws, state: dict) -> None:
+        """Count *ws* as an edge to challenge while it may write.
+
+        Only a connection that may PUT feeds a stream, so only one holds
+        a device a server could need vouched for. Counting any other let
+        a connection that had proven nothing be challenged as an edge,
+        and answer as one (D-ENT-107); a reader, or a probe of the clock,
+        carries no device either. An edge opens its clock connection
+        before its Links, so counting that one would also find no edge
+        once it has closed.
+
+        Run again on every authentication, which replaces what the
+        connection may do: one that re-authenticates as a reader stops
+        being an edge, rather than being challenged for answers its
+        ``attest`` messages may no longer carry.
+
+        Args:
+            ws: The connection.
+            state: Its per-connection state.
+        """
+        if state["clock_only"] or CAP_PUT not in state["caps"]:
+            with self._attest_lock:
+                self._attest_inbox.pop(ws, None)
+            return
+        with self._attest_lock:
+            if ws in self._attest_inbox:
+                return
+            # Registered before it is counted: a challenge sent the
+            # instant this connection is counted must not have its answer
+            # fall on the floor.
+            self._attest_inbox[ws] = queue.Queue()
+        self._client_joined.set()
 
     def _handle_attest_message(self, message: str, ws) -> None:
         """Deliver an attestation message to its connection's mailbox.
@@ -1538,6 +1664,422 @@ class WsBroker:
             inbox = self._attest_inbox.get(ws)
         if inbox is not None:
             inbox.put(payload)
+
+    # ------------------------------------------------------------------
+    # Edges, and the controls forwarded to them (D-CORE-134, D-CORE-135)
+    # ------------------------------------------------------------------
+
+    def _handle_edge(self, message: str, state: dict) -> None:
+        """Record which edge process this connection belongs to.
+
+        Every process that announces is kept, in the order it did. An
+        edge id is held by the first of them still connected: a second
+        process naming it is refused and named, as a second sender of
+        one stream is, and takes it over once the holder has gone. The
+        holder is pinged, so a holder whose peer has gone is closed
+        rather than waited out. Edges started without an id are each
+        their own process and never conflict.
+
+        Args:
+            message: The raw ``edge`` message.
+            state: Its connection's state.
+        """
+        from .....common.launch_config import check_edge_id
+
+        announced = decode_edge(message)
+        try:
+            edge_id = (
+                None if announced is None else check_edge_id(announced[0])
+            )
+        except (TypeError, ValueError):
+            announced = None
+        if announced is None:
+            self._warn_once(
+                "edge:malformed",
+                f"Ignored a malformed edge announcement from "
+                f"{state['peer']}.",
+            )
+            return
+        instance = announced[1]
+        with self._edges_lock:
+            entry = self._edges.get(instance)
+            switched = state.get("edge") not in (None, instance) or (
+                entry is not None and entry["edge_id"] != edge_id
+            )
+            if not switched:
+                if entry is None:
+                    entry = {"edge_id": edge_id, "conns": []}
+                    self._edges[instance] = entry
+                if not any(s is state for s in entry["conns"]):
+                    entry["conns"].append(state)
+                state["edge"] = instance
+            holder = self._holder(edge_id)
+        if switched:
+            self._warn_connection(
+                state,
+                "edge:switched",
+                f"Ignored an edge announcement from {state['peer']} that "
+                f"names another edge or process than this connection's "
+                f"earlier one.",
+            )
+            return
+        if holder is None or holder is entry:
+            return
+        other = holder["conns"][-1]["peer"] if holder["conns"] else "a peer"
+        self._warn_connection(
+            state,
+            "edge:taken",
+            f"WsBroker: refusing edge {edge_id!r} from {state['peer']} for "
+            f"now: the process at {other} is already that edge, and an edge "
+            f"id belongs to one process. Two edges were started with one "
+            f"edge id, or this one restarted while its earlier connections "
+            f"still look open; those are being pinged. Controls for its "
+            f"nodes go to {other} until it has gone, then here.",
+        )
+        self._probe_edge(holder)
+
+    def _holder(self, edge_id: Optional[str]) -> Optional[dict]:
+        """The process holding *edge_id*: the first still connected.
+
+        Called with ``_edges_lock`` held.
+
+        Args:
+            edge_id: An edge id; None never conflicts and has no holder.
+
+        Returns:
+            Its entry, or None.
+        """
+        if edge_id is None:
+            return None
+        return next(
+            (
+                entry
+                for entry in self._edges.values()
+                if entry["edge_id"] == edge_id and entry["conns"]
+            ),
+            None,
+        )
+
+    def _holders(self) -> List[dict]:
+        """One entry per edge connected, in the order they announced.
+
+        Called with ``_edges_lock`` held. An edge id counts once, by its
+        holder; every edge started without an id counts.
+        """
+        seen: set = set()
+        holders = []
+        for entry in self._edges.values():
+            if not entry["conns"]:
+                continue
+            if entry["edge_id"] is not None:
+                if entry["edge_id"] in seen:
+                    continue
+                seen.add(entry["edge_id"])
+            holders.append(entry)
+        return holders
+
+    def _probe_edge(self, holder: dict) -> None:
+        """Ping a holder's connections, closing those that do not answer.
+
+        At most one probe in flight per holder, and one every
+        :data:`SENDER_PROBE_INTERVAL_S`, as for a stream's sender. A
+        connection closed here leaves through ``_leave_edges``, which
+        hands the edge id to the next process waiting for it.
+
+        Args:
+            holder: The holding process's entry.
+        """
+        loop = self._loop
+        if loop is None:
+            return
+        now = time.monotonic()
+        with self._edges_lock:
+            if holder.get("probing"):
+                return
+            if now - holder.get("probed_at", -1e9) < SENDER_PROBE_INTERVAL_S:
+                return
+            holder["probing"] = True
+            holder["probed_at"] = now
+            states = list(holder["conns"])
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._ping_edge(holder, states), loop
+            )
+        except RuntimeError:
+            holder["probing"] = False
+
+    async def _ping_edge(self, holder: dict, states: List[dict]) -> None:
+        """Close each of *states* that does not answer a ping in time.
+
+        Args:
+            holder: The entry the connections belong to.
+            states: Its connections when the probe began.
+        """
+
+        async def answered(ws) -> None:
+            await (await ws.ping())
+
+        try:
+            for state in states:
+                ws = state.get("ws")
+                if ws is None:
+                    continue
+                try:
+                    await asyncio.wait_for(
+                        answered(ws), timeout=SENDER_PROBE_TIMEOUT_S
+                    )
+                except Exception:
+                    # Its handler's finally runs _leave_edges.
+                    try:
+                        ws.transport.abort()
+                    except Exception:
+                        pass
+        finally:
+            holder["probing"] = False
+
+    def _warn_connection(self, state: dict, cause: str, message: str) -> None:
+        """Say *message* once per connection and *cause*.
+
+        Kept on the connection's state rather than in ``_reported``, so
+        what a peer sends cannot grow the broker's memory (D-CORE-134).
+
+        Args:
+            state: The connection's state.
+            cause: A fixed key naming the problem.
+            message: What to say.
+        """
+        warned = state.setdefault("warned", set())
+        if cause in warned:
+            return
+        warned.add(cause)
+        log.warning(message)
+
+    def _leave_edges(self, state: dict) -> None:
+        """Forget *state* as an edge's connection, and fail what it owes.
+
+        A control sent on this connection can no longer be answered, so
+        its caller is woken now rather than at its deadline. When this
+        was a holder's last connection, the next process that announced
+        the same edge id holds it from now on.
+
+        Args:
+            state: A connection's state.
+        """
+        with self._edges_lock:
+            instance = state.pop("edge", None)
+            entry = self._edges.get(instance)
+            if entry is not None:
+                entry["conns"] = [s for s in entry["conns"] if s is not state]
+                if not entry["conns"]:
+                    del self._edges[instance]
+            owed = [
+                pending
+                for pending in self._control_pending.values()
+                if pending["state"] is state and not pending["done"].is_set()
+            ]
+            for pending in owed:
+                pending["lost"] = True
+                pending["done"].set()
+
+    def connected_edges(self) -> List[Optional[str]]:
+        """The edge id of every edge connected, one per edge.
+
+        Returns:
+            Edge ids, None for each edge started without one, in the
+            order they announced themselves. A process waiting for an
+            edge id another holds is not counted.
+        """
+        with self._edges_lock:
+            return [entry["edge_id"] for entry in self._holders()]
+
+    def _edge_connection(self, edge_id: Optional[str], node: str) -> dict:
+        """The connection a control for a node on *edge_id* goes out on.
+
+        A node assigned to an edge goes to the process holding that
+        edge id. One that names none is built by every edge, so it goes
+        to the only edge connected and is refused when there are
+        several. Only edges that announce themselves count: one older
+        than g.Pype 4.2.0 is neither reached nor counted.
+
+        Args:
+            edge_id: The node's edge id, or None.
+            node: The node's document id, for the messages.
+
+        Returns:
+            The state of the process's newest connection: after a
+            reconnect, an older one is the likeliest to be dead.
+
+        Raises:
+            EdgeNotConnected: If no such edge is connected.
+            EdgeAmbiguous: If the node names no edge and several are.
+        """
+        from ..edge_control import EdgeAmbiguous, EdgeNotConnected
+
+        with self._edges_lock:
+            entries = self._holders()
+            if edge_id is not None:
+                entries = [e for e in entries if e["edge_id"] == edge_id]
+            ids = [e["edge_id"] for e in entries]
+            target = entries[0]["conns"][-1] if len(entries) == 1 else None
+        if target is not None:
+            return target
+        older = (
+            " An edge older than g.Pype 4.2.0 does not announce itself and "
+            "is not reached."
+        )
+        if not entries and edge_id is not None:
+            raise EdgeNotConnected(
+                f"node '{node}' runs on edge '{edge_id}', which is not "
+                f"connected.{older}"
+            )
+        if not entries:
+            raise EdgeNotConnected(
+                f"node '{node}' runs on an edge, and none is connected."
+                f"{older}"
+            )
+        named = ", ".join("no id" if i is None else repr(i) for i in ids)
+        raise EdgeAmbiguous(
+            f"node '{node}' names no edge, and {len(ids)} edges are "
+            f"connected ({named}); each of them runs it. Give it an edge_id."
+        )
+
+    def request_control(
+        self,
+        edge_id: Optional[str],
+        node: str,
+        op: str,
+        arg: Optional[dict] = None,
+        action: Optional[str] = None,
+        timeout: float = 5.0,
+    ) -> dict:
+        """Send a control to the edge running *node*, and wait for it.
+
+        Called on the pipeline caller's thread, never the loop's: the
+        loop only sends and delivers the answer, as for attestation.
+
+        A refusal after the control may have reached the edge -- not
+        answered in time, or the connection lost before the answer --
+        leaves its outcome unknown: the edge may have applied it, and
+        may still. A caller retrying an action that is not safe to
+        repeat has to read the state first.
+
+        Args:
+            edge_id: The node's edge id, or None.
+            node: The node's document id.
+            op: ``get``, ``set`` or ``invoke``.
+            arg: The update, or the action's argument.
+            action: The action's name, for ``invoke``.
+            timeout: Seconds to wait, sending included.
+
+        Returns:
+            ``{"result": ...}`` or ``{"error": (kind, message)}``.
+
+        Raises:
+            EdgeNotConnected: If no such edge is connected, the send
+                failed, or the connection closed before it answered.
+            EdgeAmbiguous: If the node names no edge and several are
+                connected.
+            EdgeNotAnswering: If no answer came within *timeout*,
+                sending included.
+            RuntimeError: If called on the broker's own loop thread,
+                where waiting would stop the loop that delivers the
+                answer.
+        """
+        from ..edge_control import EdgeNotAnswering, EdgeNotConnected
+
+        loop = self._loop
+        if loop is None or not threads.available():
+            # Without threads the caller is the loop (D-CORE-129).
+            raise EdgeNotConnected(
+                f"node '{node}' runs on an edge, and this process cannot "
+                f"wait for one: its broker is not running, or it runs "
+                f"without threads."
+            )
+        if threading.current_thread() is self._thread:
+            raise RuntimeError(
+                "a control for an edge cannot be awaited on the broker's "
+                "own loop thread"
+            )
+        deadline = time.monotonic() + timeout
+        target = self._edge_connection(edge_id, node)
+        where = "the edge" if edge_id is None else f"edge '{edge_id}'"
+        request_id = uuid.uuid4().hex
+        pending = {
+            "state": target,
+            "done": threading.Event(),
+            "reply": None,
+            "lost": False,
+        }
+        with self._edges_lock:
+            self._control_pending[request_id] = pending
+        try:
+            message = encode_control(request_id, node, op, arg, action)
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    target["ws"].send(message), loop
+                ).result(timeout=max(deadline - time.monotonic(), 0.0))
+            except (TimeoutError, futures.TimeoutError):
+                # websockets writes the frame before it drains, so it
+                # may have gone out: unknown, not refused.
+                raise EdgeNotAnswering(
+                    f"{where} did not take the control for node '{node}' "
+                    f"within {timeout:g} s; it may still apply it."
+                ) from None
+            except Exception as error:
+                raise EdgeNotConnected(
+                    f"node '{node}' runs on {where}, and the control could "
+                    f"not be sent to it: {type(error).__name__}"
+                ) from None
+            answered = pending["done"].wait(
+                max(deadline - time.monotonic(), 0.0)
+            )
+            if not answered:
+                raise EdgeNotAnswering(
+                    f"{where} did not answer within {timeout:g} s for node "
+                    f"'{node}'; it may still apply the control."
+                )
+            if pending["lost"]:
+                raise EdgeNotConnected(
+                    f"{where} closed its connection before answering for "
+                    f"node '{node}'."
+                )
+            return pending["reply"]
+        finally:
+            with self._edges_lock:
+                self._control_pending.pop(request_id, None)
+
+    def _handle_control_result(self, message: str, state: dict) -> None:
+        """Deliver an edge's answer to the caller waiting for it.
+
+        Taken only from the connection the control was sent on: a
+        result naming any other request, or arriving on any other
+        connection, is dropped and said once.
+
+        Args:
+            message: The raw ``control_result`` message.
+            state: Its connection's state.
+        """
+        decoded = decode_control_result(message)
+        delivered = False
+        if decoded is not None:
+            request_id, reply = decoded
+            with self._edges_lock:
+                pending = self._control_pending.get(request_id)
+                if (
+                    pending is not None
+                    and pending["state"] is state
+                    and not pending["done"].is_set()
+                ):
+                    pending["reply"] = reply
+                    pending["done"].set()
+                    delivered = True
+        if not delivered:
+            self._warn_connection(
+                state,
+                "control:stray",
+                f"Ignored a control result from {state['peer']} that "
+                f"answers no control sent to it, or is malformed.",
+            )
 
     def _handle_subscribe(self, msg: dict, ws, subscribed: List[str]) -> None:
         """Register *ws* as a subscriber for the requested stream_id."""
@@ -1615,6 +2157,86 @@ class WsBroker:
         with self._subscribers_lock:
             return len(self._subscribers.get(stream_id) or ())
 
+    def _handle_tap(self, msg: dict, ws, state: dict) -> None:
+        """Give *ws* a copy of what *stream_id*'s sender writes.
+
+        The sender's context comes first if it already sent one, as a
+        subscriber's stored context does: a tap that arrives after the
+        edge would otherwise never learn what the frames are.
+
+        Args:
+            msg: The decoded message.
+            ws: The connection asking.
+            state: Its per-connection state, which records the taps so
+                the disconnect sweep can remove them.
+        """
+        stream_id = msg.get("stream_id")
+        if not stream_id:
+            return
+        with self._taps_lock:
+            self._taps.setdefault(stream_id, set()).add(ws)
+        state.setdefault("tapped", []).append(stream_id)
+        log.debug("WsBroker: client tapped %s", stream_id)
+        with self._contexts_lock:
+            ctx = self._contexts.get(stream_id)
+        if ctx is not None and self._loop is not None:
+            asyncio.run_coroutine_threadsafe(
+                self._safe_send_text(ws, encode_context(stream_id, ctx)),
+                self._loop,
+            )
+
+    def _handle_untap(self, msg: dict, ws, state: dict) -> None:
+        """Stop copying *stream_id* to this connection; silent if it was not.
+
+        Args:
+            msg: The decoded message.
+            ws: The connection asking.
+            state: Its per-connection state.
+        """
+        stream_id = msg.get("stream_id")
+        if not stream_id:
+            return
+        with self._taps_lock:
+            conns = self._taps.get(stream_id)
+            if conns:
+                conns.discard(ws)
+                if not conns:
+                    self._taps.pop(stream_id, None)
+        tapped = state.get("tapped", [])
+        while stream_id in tapped:
+            tapped.remove(stream_id)
+
+    def tap_count(self, stream_id: str) -> int:
+        """How many connections are tapping *stream_id*.
+
+        Args:
+            stream_id: The stream to count.
+
+        Returns:
+            Number of tapping connections.
+        """
+        with self._taps_lock:
+            return len(self._taps.get(stream_id) or ())
+
+    def _copy_to_taps(self, stream_id: str, payload) -> None:
+        """Send *payload* -- a frame as sent, or a context -- to the taps.
+
+        Args:
+            stream_id: The stream it belongs to.
+            payload: ``bytes`` for a frame, ``str`` for a context.
+        """
+        with self._taps_lock:
+            conns = list(self._taps.get(stream_id, ()))
+        if not conns or self._loop is None:
+            return
+        send = (
+            self._safe_send_text
+            if isinstance(payload, str)
+            else self._safe_send
+        )
+        for ws in conns:
+            asyncio.run_coroutine_threadsafe(send(ws, payload), self._loop)
+
     @property
     def is_running(self) -> bool:
         """Whether this broker is serving.
@@ -1665,6 +2287,7 @@ class WsBroker:
         """
         with self._contexts_lock:
             self._contexts[stream_id] = context
+        self._copy_to_taps(stream_id, encode_context(stream_id, context))
         with self._context_receivers_lock:
             cb = self._context_receivers.get(stream_id)
         if cb is None:
@@ -1747,6 +2370,9 @@ class WsBroker:
             return
         if state.get("refused_contexts"):
             self._take_refused(stream_id, state)
+        # Before the receiver lookup: a tap gets what the stream's holder
+        # wrote, whether or not this process has a receiver for it yet.
+        self._copy_to_taps(stream_id, message)
 
         with self._receivers_lock:
             cb = self._receivers.get(stream_id)

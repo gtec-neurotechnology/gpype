@@ -85,7 +85,8 @@ class Recording:
             the only source left.
         extras: Ready-made port-context entries the reader already knows
             how to name -- ``Constants.Keys.DEVICE_SERIAL``,
-            ``CHANNEL_UNITS``, ``START_TIME``, ``SAMPLING_RATE_EXACT``,
+            ``CHANNEL_UNITS``, ``CHANNEL_TYPES``, ``START_TIME``,
+            ``SAMPLING_RATE_EXACT``,
             ``MARKERS``, ``GAPS``, ``TRUST``. Markers and gaps index the
             recording's first sample. Merged into the output port
             context verbatim. The one exception is the key ``"mark"``:
@@ -246,6 +247,11 @@ def read_h5(path: str, variable_name: str, has_time_row: bool) -> Recording:
                 extras[Constants.Keys.DEVICE_SERIAL] = meta["device_serial"]
             if "channel_units" in meta:
                 extras[Constants.Keys.CHANNEL_UNITS] = meta["channel_units"]
+            # Any string, as a type is read (D-NODE-97).
+            if isinstance(meta.get("channel_types"), list):
+                extras[Constants.Keys.CHANNEL_TYPES] = [
+                    channels.read_type(kind) for kind in meta["channel_types"]
+                ]
             for key, name in (
                 (Constants.Keys.CHANNEL_GAINS, "channel_gains"),
                 (Constants.Keys.CHANNEL_OFFSETS, "channel_offsets"),

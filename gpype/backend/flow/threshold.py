@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import numpy as np
 
@@ -12,6 +12,15 @@ from ..core.io_node import IONode
 PORT_IN = Constants.Defaults.PORT_IN
 #: Default output port identifier
 PORT_OUT = Constants.Defaults.PORT_OUT
+
+
+class _Levels(NamedTuple):
+    """The three live values, replaced whole so ``step()`` never sees a
+    new level with an old release (D-NODE-21)."""
+
+    level: float
+    release: float
+    dwell: int
 
 
 class Threshold(IONode):
@@ -115,9 +124,12 @@ class Threshold(IONode):
         # the controllable half as instance state and treats the
         # configuration as the initial value rather than the current one.
         opt = self.Configuration.OptionalKeys
-        self._level = float(self.config[self.Configuration.Keys.LEVEL])
-        self._release = float(self.config.get(opt.RELEASE, self._level))
-        self._dwell = int(self.config.get(opt.DWELL, 1))
+        level = float(self.config[self.Configuration.Keys.LEVEL])
+        self._levels = _Levels(
+            level=level,
+            release=float(self.config.get(opt.RELEASE, level)),
+            dwell=int(self.config.get(opt.DWELL, 1)),
+        )
 
     def setup(
         self, data: dict[str, np.ndarray], port_context_in: dict[str, dict]
@@ -147,11 +159,7 @@ class Threshold(IONode):
         Returns:
             ``level``, ``release`` and ``dwell`` as they stand.
         """
-        return {
-            "level": self._level,
-            "release": self._release,
-            "dwell": self._dwell,
-        }
+        return self._levels._asdict()
 
     @controllable
     def set_control(self, arg: dict) -> dict:
@@ -205,11 +213,10 @@ class Threshold(IONode):
                 f"output latches on"
             )
 
-        # Assigned together, after every check, so a refused request
-        # leaves the node exactly as it was rather than half-moved.
-        self._level = level
-        self._release = release
-        self._dwell = dwell
+        # One assignment, after every check: a refused request leaves the
+        # node exactly as it was, and step() reads either the old three
+        # or the new three, never a mix.
+        self._levels = _Levels(level=level, release=release, dwell=dwell)
         return self.get_control()
 
     def step(self, data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -224,10 +231,8 @@ class Threshold(IONode):
         frame = data[PORT_IN]
         # The live values, not the configured ones: set_control moves
         # these while the pipeline runs, and reading them here is what
-        # makes a change take effect on the very next frame.
-        level = self._level
-        release = self._release
-        dwell = self._dwell
+        # makes a change take effect on the very next frame. Read once.
+        level, release, dwell = self._levels
         keys = self.Configuration.Keys
         above = self.config[keys.DIRECTION] == self.ABOVE
 

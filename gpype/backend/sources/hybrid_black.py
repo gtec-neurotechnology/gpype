@@ -10,7 +10,13 @@ from ...common._private import channels, device_probe
 from ...common._private.naming import node_label
 from ...common.constants import Constants
 from ..core.o_port import OPort
-from .base.amplifier_source import AmplifierSource, apply_channel_units
+from .base.amplifier_source import (
+    AmplifierSource,
+    apply_channel_units,
+    channel_selection_of,
+    channel_types_of,
+    check_channel_types,
+)
 
 #: Default output port identifier
 PORT_OUT = Constants.Defaults.PORT_OUT
@@ -51,11 +57,18 @@ def _load() -> None:
 
 
 class HybridBlack(AmplifierSource):
-    """Unicorn Hybrid Black amplifier for wireless EEG acquisition.
+    """Unicorn Hybrid Black, wireless EEG over Bluetooth.
 
-    Interface to g.tec Unicorn Hybrid Black wireless EEG amplifier using
-    Bluetooth. Supports 8-channel EEG acquisition at 250 Hz, plus optional
-    accelerometer, gyroscope, battery, counter, and validation channels.
+    Acquires 8 EEG channels at a fixed 250 Hz. Beside them it can add a
+    3-axis accelerometer (in g), a 3-axis gyroscope (in deg/s), battery
+    level (in %), a sample counter and a validation flag, the last a
+    quality channel: 17 channels in all. ``test_signal`` replaces the
+    electrodes with the device's test signal. Like every amplifier node
+    it stamps each block with the time it reached this computer, attests
+    the device as genuine g.tec hardware, and offers OSCAR artifact
+    removal (``enable_oscar``), a choice of channels
+    (``channel_selection``) and channel types for electrodes that
+    measure something other than EEG (``channel_types``).
 
     On macOS the main thread must run an event loop while the node
     acquires, as ``MainApp.run()`` does: the driver receives every
@@ -63,6 +76,9 @@ class HybridBlack(AmplifierSource):
     script whose main thread only sleeps gets read errors naming that
     cause.
     """
+
+    #: See AmplifierSource.FAVOURITE_KIND.
+    FAVOURITE_KIND = "HybridBlack"
 
     #: The optional data streams, all off unless asked for.
     DEFAULT_INCLUDE_ACCEL: bool = False
@@ -130,14 +146,14 @@ class HybridBlack(AmplifierSource):
             """Optional configuration keys."""
 
             #: Serial number of the target device. Recorded because it
-            #: selects which amplifier is opened; absent means the first
-            #: one discovered.
+            #: selects which amplifier is opened; absent means the unit
+            #: opened last time, or the only one.
             SERIAL = "serial"
 
     def __init__(
         self,
         serial: Optional[str] = None,
-        channel_count: Optional[int] = None,
+        channel_selection: Optional[list] = None,
         frame_size: Optional[int] = None,
         include_accel: Optional[bool] = None,
         include_gyro: Optional[bool] = None,
@@ -145,6 +161,8 @@ class HybridBlack(AmplifierSource):
         test_signal: Optional[bool] = None,
         enable_oscar: bool = False,
         edge_id: Optional[str] = None,
+        channel_types: Optional[dict] = None,
+        channel_count: Optional[int] = None,
         **kwargs,
     ):
         """Initialize Unicorn Hybrid Black amplifier source.
@@ -154,9 +172,11 @@ class HybridBlack(AmplifierSource):
         residency and under ``load_from``.
 
         Args:
-            serial: Serial number of target device. Uses first discovered
-                if None.
-            channel_count: Number of EEG channels (1-8). Defaults to 8.
+            serial: Serial number of target device. If None, the unit
+                opened last time where it is listed, else the only
+                one listed; several are refused as ambiguous.
+            channel_selection: EEG channels to acquire, 0-based and
+                ascending, 0 to 7. Defaults to all eight.
             frame_size: Samples per processing frame.
             include_accel: Include accelerometer channels (3 channels).
             include_gyro: Include gyroscope channels (3 channels).
@@ -167,9 +187,20 @@ class HybridBlack(AmplifierSource):
             edge_id: Which edge runs this node, matched against the
                 edge process's --edge-id. None, the default, is every
                 edge; ignored when the pipeline is not distributed.
+            channel_types: What EEG channels measure where it is not
+                EEG, keyed by a type from Constants.ChannelTypes or by
+                'trigger' or 'auxiliary', e.g. ``{"eog": [7]}``. Channel
+                numbers as in channel_selection. Channels not named are
+                EEG.
+            channel_count: Deprecated; the first N channels, i.e.
+                ``channel_selection=range(N)``.
             **kwargs: Additional arguments for parent AmplifierSource.
+
+        Raises:
+            ValueError: If the channel selection is not valid or names a
+                channel beyond the eighth, or if channel_types has an
+                unknown key, names a channel twice or one not acquired.
         """
-        # Validate and set channel count (1-8 EEG channels supported)
         keys = self.Configuration.Keys
         # A restored configuration binds to the named parameters, in the
         # per-port list form it was stored as, so normalise them here.
@@ -181,9 +212,21 @@ class HybridBlack(AmplifierSource):
         if restored is not None:
             channel_count = restored
 
-        if channel_count is None:
-            channel_count = self.NUM_EEG_CHANNELS
-        channel_count = max(1, min(channel_count, self.NUM_EEG_CHANNELS))
+        # The deprecated count keeps the clamp to 1-8 it always had.
+        if channel_selection is None and channel_count is not None:
+            channel_count = max(1, min(channel_count, self.NUM_EEG_CHANNELS))
+        selection = channel_selection_of(channel_selection, channel_count)
+        if selection is None:
+            selection = list(range(self.NUM_EEG_CHANNELS))
+        if selection[-1] >= self.NUM_EEG_CHANNELS:
+            raise ValueError(
+                f"channel_selection names channel {selection[-1]}, but the "
+                f"Unicorn has {self.NUM_EEG_CHANNELS} EEG channels, 0 to "
+                f"{self.NUM_EEG_CHANNELS - 1}."
+            )
+        channel_count = len(selection)
+        channel_types = channel_types_of(channel_types)
+        check_channel_types(channel_types, selection)
 
         # Set default values for optional parameters
         if include_accel is None:
@@ -207,8 +250,8 @@ class HybridBlack(AmplifierSource):
         # Configure output ports
         kwargs.setdefault(keys.OUTPUT_PORTS, [OPort.Configuration()])
         # Recorded, None included, as the chain this replaced recorded it:
-        # a document that lost it would open whichever amplifier answered
-        # first.
+        # a document that lost it would open the favourite or the only
+        # Unicorn listed, perhaps not the one it was recorded with.
         kwargs[self.Configuration.OptionalKeys.SERIAL] = serial or None
 
         # Initialize parent amplifier source with Hybrid Black specifications
@@ -234,6 +277,7 @@ class HybridBlack(AmplifierSource):
             enable_oscar=enable_oscar,
             channel_count=total_channels,
             eeg_channel_count=channel_count,
+            channel_selection=selection,
             sampling_rate=self.SAMPLING_RATE,
             frame_size=frame_size,
             decimation_factor=1,
@@ -242,6 +286,7 @@ class HybridBlack(AmplifierSource):
             include_aux=include_aux,
             test_signal=test_signal,
             edge_id=edge_id,
+            channel_types=channel_types,
             **kwargs,
         )
 
@@ -250,6 +295,8 @@ class HybridBlack(AmplifierSource):
         # Store device configuration
         self._target_sn = serial
         self._eeg_channel_count = channel_count
+        #: The EEG channels acquired, 0-based.
+        self._channel_selection = selection
         self._total_channels = total_channels
         self._include_accel = include_accel
         self._include_gyro = include_gyro
@@ -294,9 +341,9 @@ class HybridBlack(AmplifierSource):
         """Open the device before the entitlement gate. See the base class.
 
         Safe to call twice: the handle opened here is the one ``start()``
-        uses. Never raises. A failure -- the device off, no licence -- is
-        logged once and raised again by ``start()``, without a second
-        open.
+        uses. Never raises. A failure -- the device off or out of range
+        -- is logged once and raised again by ``start()``, without a
+        second open.
         """
         if self._device is not None:
             return
@@ -326,9 +373,9 @@ class HybridBlack(AmplifierSource):
     def _connect(self) -> None:
         """Open and configure the Unicorn.
 
-        A ``gtec_unicorn.LicenseError`` -- no active licence for the
-        product it names -- is raised unchanged: it is not a connection
-        problem, and asking again cannot change the answer (D-NODE-64).
+        A failed open is raised as gtec_unicorn raised it, such as a
+        ``gtec_unicorn.DeviceError``; opening needs no licence from
+        gtec_unicorn 2.0.0 on (D-NODE-112).
 
         Raises:
             RuntimeError: If gtec_unicorn cannot be loaded.
@@ -339,14 +386,23 @@ class HybridBlack(AmplifierSource):
         _load()
         serial = self._target_sn
         if serial is None:
-            devices = list(unicorn.Amplifier.get_connected_devices() or [])
-            if not devices:
+            listed = [
+                str(device)
+                for device in unicorn.Amplifier.get_connected_devices() or []
+            ]
+            # The favourite where it is listed, else the only one listed,
+            # else refused (D-NODE-77). Listed means paired on Windows and
+            # in range elsewhere; whether a Unicorn is switched on is known
+            # only by opening it. One this process holds is not available,
+            # unless nothing else is: then the check below names it.
+            free = [name for name in listed if not device_probe._is_held(name)]
+            serial = self._choose_serial(free or listed)
+            if serial is None:
                 raise ConnectionError(
                     "No Unicorn device available. Please pair with a "
                     "Unicorn first."
                 )
-            serial = str(devices[0])
-            self.log(f"Using first available device: {serial}")
+            self.log(f"Using Unicorn {serial}")
 
         # A second open of a serial this process already holds returns
         # that same session, and whichever closes first ends it for both
@@ -364,8 +420,9 @@ class HybridBlack(AmplifierSource):
             # ones each scan carries, in configuration order -- EEG,
             # accelerometer, gyroscope, then battery, counter and
             # validation -- which is the layout setup() declares.
+            # gtec_unicorn numbers EEG channels from 1.
             device.configure(
-                eeg_channels=self._eeg_channel_count,
+                eeg_channels=[i + 1 for i in self._channel_selection],
                 accelerometer=bool(self._include_accel),
                 gyroscope=bool(self._include_gyro),
                 battery=bool(self._include_aux),
@@ -395,6 +452,7 @@ class HybridBlack(AmplifierSource):
         self._device = device
         # Pinned to the unit that answered, so a restart reopens it.
         self._target_sn = str(device.serial_number)
+        self._remember_serial(self._target_sn)
         # A second open of this serial in this process would share this
         # session, and its close would end it (gtec-unicorn-c W-7). The
         # probe reads this and leaves the serial alone.
@@ -412,8 +470,6 @@ class HybridBlack(AmplifierSource):
         Raises:
             RuntimeError: If gtec_unicorn cannot be loaded.
             ConnectionError: If no Unicorn is available.
-            gtec_unicorn.LicenseError: If no licence for the product it
-                names is active on this machine.
             gtec_unicorn.DeviceError: If the device cannot be opened or
                 started.
         """
@@ -501,26 +557,28 @@ class HybridBlack(AmplifierSource):
         # triple, each block present only if it was asked for.
         #
         # The auxiliary triple is battery, counter and validation. The
-        # counter is the device's own sample number and the validation
-        # flag is a validity indicator, so INDEX and QUALITY would name
-        # them more precisely -- but Sync consumes both of those roles,
-        # which would silently remove channels the user turned on with
-        # include_aux. They are carried as auxiliary data instead, which
-        # is what the user asked for.
-        roles = [Constants.ChannelRoles.SIGNAL] * self._eeg_channel_count
-        for present, count in (
-            (self._include_accel, self.NUM_ACCEL_CHANNELS),
-            (self._include_gyro, self.NUM_GYRO_CHANNELS),
-            (self._include_aux, self.NUM_AUX_CHANNELS),
-        ):
-            if present:
-                roles += [Constants.ChannelRoles.AUXILIARY] * count
+        # validation flag is quality: Sync carries a quality channel on a
+        # stream with no index, as this one is, so it reaches the nodes
+        # downstream. The counter stays auxiliary. It is the device's own
+        # sample number, but an index is consumed by Sync, which would
+        # silently remove a channel the user turned on with include_aux.
+        #
+        # The EEG channels take their roles and types from
+        # channel_types (AmplifierSource.channel_description).
+        roles_c = Constants.ChannelRoles
+        appended: list = []
+        if self._include_accel:
+            appended += [roles_c.AUXILIARY] * self.NUM_ACCEL_CHANNELS
+        if self._include_gyro:
+            appended += [roles_c.AUXILIARY] * self.NUM_GYRO_CHANNELS
+        if self._include_aux:
+            appended += [roles_c.AUXILIARY, roles_c.AUXILIARY, roles_c.QUALITY]
 
         # Roles only, no labels. Naming the stamp would mean naming the
         # measured channels too, and this device reports no montage, so
         # the stamp is found by role -- never by position or by name.
         stamped = self.NUM_TIMELINE_CHANNELS
-        roles += [Constants.ChannelRoles.TIMESTAMP] * stamped
+        appended += [Constants.ChannelRoles.TIMESTAMP] * stamped
 
         units = self.channel_units()
         for context in port_context_out.values():
@@ -528,7 +586,9 @@ class HybridBlack(AmplifierSource):
             # device's channels, and the stamp is not one of them.
             total = channels.channel_count(context)
             context[Constants.Keys.CHANNEL_COUNT] = total + stamped
-            context.update(channels.describe(roles))
+            context.update(
+                self.channel_description(self._eeg_channel_count, appended)
+            )
             apply_channel_units(context, units)
         return port_context_out
 

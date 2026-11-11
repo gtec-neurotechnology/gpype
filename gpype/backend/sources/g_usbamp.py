@@ -8,10 +8,15 @@ import numpy as np
 
 from ...common._private import channels, driver_usage
 from ...common.constants import Constants
+from .base import favourite
 from .base.amplifier_source import (
     AmplifierSource,
     apply_channel_units,
     as_whole_number,
+    channel_selection_of,
+    channel_types_of,
+    check_channel_types,
+    driver_selection,
     opens_no_device,
     unopened_shape,
 )
@@ -55,10 +60,23 @@ def _as_group_flags(value, name: str):
 
 
 class GUSBamp(AmplifierSource):
-    """g.USBamp biosignal amplifier for real-time data acquisition.
+    """g.USBamp biosignal amplifier over USB, through the g.tec Device Service.
 
-    Interface to g.tec's g.USBamp wired biosignal amplifier.
+    Acquires 16 channels in four groups of four, each group on its own
+    ground and reference or on the common ones, at rates from 32 Hz to
+    38.4 kHz; an 8-channel unit runs at 128, 256 or 512 Hz. A channel
+    can be derived bipolar against another, and the digital trigger
+    input is appended as one more channel; the sample counter takes the
+    place of channel 16 rather than adding one. Like every amplifier node
+    it stamps each block with the time it reached this computer, attests
+    the device as genuine g.tec hardware, and offers OSCAR artifact
+    removal (``enable_oscar``), a choice of channels
+    (``channel_selection``) and channel types for electrodes that
+    measure something other than EEG (``channel_types``).
     """
+
+    #: See AmplifierSource.FAVOURITE_KIND.
+    FAVOURITE_KIND = "GUSBamp"
 
     # One channel appended after the device's own, carrying the
     # instant each block was first seen on this host.
@@ -78,6 +96,12 @@ class GUSBamp(AmplifierSource):
     # would ask the amplifier for more acquisition channels, on this
     # build or on a 4.0.x one reading the document (D-CORE-67).
     NUM_TIMELINE_CHANNELS = 1
+
+    #: The device channel ``enable_counter`` writes the counter over,
+    #: 0-based: physical channel 16. The GDS header: "a sample counter
+    #: [...] applied on channel 16 instead of the measured signal if
+    #: selected for acquisition (overrun at 1,000,000 samples)".
+    COUNTER_CHANNEL = 15
 
     class Configuration(AmplifierSource.Configuration):
         """Configuration class for g.USBamp amplifier parameters."""
@@ -114,15 +138,15 @@ class GUSBamp(AmplifierSource):
             BIPOLAR_CHANNELS = "bipolar_channels"
             #: The serial of the unit that opened, wherever one did. A
             #: process that opens no device -- a server, or a replay --
-            #: keeps None, which means what it meant to the author:
-            #: whichever amplifier answers first.
+            #: keeps None, which means what it meant to the author: the
+            #: unit opened last time, or the only one.
             SERIAL = "serial"
 
     def __init__(
         self,
         serial: str = None,
         sampling_rate: float = None,
-        channel_count: int = None,
+        channel_selection: Optional[list] = None,
         frame_size: int = None,
         enable_trigger: bool = None,
         enable_counter: bool = None,
@@ -132,38 +156,54 @@ class GUSBamp(AmplifierSource):
         bipolar_channels: list = None,
         enable_oscar: bool = False,
         edge_id: Optional[str] = None,
+        channel_types: Optional[dict] = None,
+        channel_count: int = None,
         **kwargs,
     ):
         """Initialize g.USBamp amplifier interface.
 
         Args:
-            serial: Device serial number. Uses first available if None.
+            serial: Device serial number. If None, the unit opened last
+                time where it is free, else the only free one;
+                several are refused as ambiguous.
             sampling_rate: Sampling frequency in Hz.
-            channel_count: Number of channels to acquire.
+            channel_selection: Channels to acquire, 0-based and
+                ascending. Defaults to all 16: g.NEEDaccess cannot say
+                how many a g.USBamp has, so on an 8-channel unit give
+                ``range(8)``.
             frame_size: Samples per data frame (NumberOfScans).
             enable_trigger: Enable the digital trigger channel, which is
                 appended after the acquired channels.
-            enable_counter: Enable the counter, which overwrites a channel
-                rather than adding one. Measured to occupy physical
-                channel 16, so it is only visible when all 16 channels
-                are acquired.
+            enable_counter: Enable the counter, which overwrites physical
+                channel 16 rather than adding a channel, so it is in the
+                stream only when channel 16 (number 15) is acquired.
+                That channel is then marked auxiliary.
             common_ground: Four booleans, one per channel group.
             common_reference: Four booleans, one per channel group.
             shortcut_enabled: Enable the g.USBamp shortcut.
-            bipolar_channels: Reference channel number per channel, 0 to
-                derive that channel unipolar.
+            bipolar_channels: Reference channel per selected channel, as
+                a 1-based channel number -- unlike channel_selection -- or
+                0 to derive that channel unipolar.
             enable_oscar: Run OSCAR artifact removal on this stream.
             edge_id: Which edge runs this node, matched against the
                 edge process's --edge-id. None, the default, is every
                 edge; ignored when the pipeline is not distributed.
+            channel_types: What acquired channels measure where it is
+                not EEG, keyed by a type from Constants.ChannelTypes or
+                by 'trigger' or 'auxiliary', e.g. ``{"ecg": [14]}``.
+                Channel numbers as in channel_selection. Channels not
+                named are EEG.
+            channel_count: Deprecated; the first N channels, i.e.
+                ``channel_selection=range(N)``.
             **kwargs: Additional parameters for AmplifierSource.
 
         Raises:
-            NotImplementedError: If not running on Windows.
             RuntimeError: If GDS library unavailable or device init fails.
-            ValueError: If a rate, frame size or channel count is not a
-                whole number, or if a group list does not have one entry
-                per channel group.
+            ValueError: If a rate or frame size is not a whole number,
+                if the channel selection is not valid, if a group
+                list does not have one entry per channel group, or if
+                channel_types has an unknown key, names a channel twice,
+                one not acquired, or the counter's.
         """
         # No platform guard, deliberately. The refusal that stood here
         # said the driver was Windows-only, and it had outlived the
@@ -195,6 +235,10 @@ class GUSBamp(AmplifierSource):
         sampling_rate = as_whole_number(sampling_rate, "sampling_rate")
         frame_size = as_whole_number(frame_size, "frame_size")
         channel_count = as_whole_number(channel_count, "channel_count")
+        selection = channel_selection_of(channel_selection, channel_count)
+        # Before the device is opened; what needs the acquired channels
+        # is checked once they are known, below.
+        channel_types = channel_types_of(channel_types)
 
         # Fixed-length hardware arrays. cffi accepts a short list and
         # leaves the remaining elements at whatever the struct held, so
@@ -226,6 +270,7 @@ class GUSBamp(AmplifierSource):
             # unopened_shape for the shape; the flags take the value the
             # driver itself gives None, and the serial stays as given,
             # None included.
+            channel_count = None if selection is None else len(selection)
             sampling_rate, channel_count, frame_size = unopened_shape(
                 self, sampling_rate, channel_count, frame_size
             )
@@ -253,6 +298,14 @@ class GUSBamp(AmplifierSource):
                     "GDS library is not installed."
                 ) from e
 
+            # No serial given: the favourite where it is free, else the one
+            # free g.USBamp, else refused (D-NODE-77). None listed leaves the
+            # choice, and the report of absence, to the driver.
+            if serial is None:
+                serial = self._choose_serial(
+                    favourite.gds_available("DEVICE_TYPE_GUSBAMP")
+                )
+
             #: g.USBamp device interface instance
             #
             # The digital trigger parameter is `enable_trigger` here, not
@@ -265,7 +318,7 @@ class GUSBamp(AmplifierSource):
             open_kwargs = dict(
                 serial=serial,
                 sampling_rate=sampling_rate,
-                channel_count=channel_count,
+                channel_selection=selection,
                 frame_size=frame_size,
                 enable_trigger=enable_trigger,
                 enable_counter=enable_counter,
@@ -281,15 +334,19 @@ class GUSBamp(AmplifierSource):
             # frame size to one the sampling rate supports, and reports
             # the serial of the amplifier it actually opened.
             serial = self._device.serial_number
+            self._remember_serial(serial)
             # Pinned to the unit that actually opened, so a bench with
             # two amplifiers of this model reopens the same one after a
-            # stop(). See AmplifierSource._reopen_device.
+            # stop(). See AmplifierSource._reopen_device. The channels
+            # are pinned too: the port is as wide as the first open.
+            selection = driver_selection(self._device)
             open_kwargs["serial"] = serial
+            open_kwargs["channel_selection"] = selection
             self._device_factory = functools.partial(
                 gds.GUSBamp, **open_kwargs
             )
             sampling_rate = self._device.sampling_rate
-            channel_count = self._device.channel_count
+            channel_count = len(selection)
             frame_size = self._device.frame_size
             enable_trigger = self._device.enable_trigger
             enable_counter = self._device.enable_counter
@@ -301,17 +358,22 @@ class GUSBamp(AmplifierSource):
         # trigger on the port. enable_counter overwrites a channel rather
         # than adding one, so it changes neither.
         #
-        # The GDS header states where: "a sample counter [...] applied on
-        # channel 16 instead of the measured signal if selected for
-        # acquisition (overrun at 1,000,000 samples)". So it reaches the
-        # stream only when channel 16 is among the acquired channels, and
-        # it wraps -- a single large negative step every million samples
-        # is the counter, not a fault.
+        # The GDS header states where: see COUNTER_CHANNEL. So it reaches
+        # the stream only when channel 16 is among the acquired channels,
+        # and it wraps -- a single large negative step every million
+        # samples is the counter, not a fault. setup() marks that column
+        # auxiliary, and channel_types may not name it.
         #
         # Matches what a UB-2016.03.16 did: at channel_count=16 the last
         # column counted; at channel_count=4 no column did, because
         # channel 16 was not acquired. g.HIamp differs -- there the
-        # counter takes channel 1.
+        # counter takes the first channel acquired.
+        check_channel_types(
+            channel_types,
+            selection,
+            self._counter_of(selection, enable_counter),
+            self._device,
+        )
 
         # Set up data callback for real-time streaming
         if self._device is not None:
@@ -320,8 +382,8 @@ class GUSBamp(AmplifierSource):
         # Initialize parent AmplifierSource with final configuration
         #
         # The serial is stored, unlike in the other GDS sources, because a
-        # configuration restored without it opens whichever amplifier
-        # happens to be first. That is a different device from the one the
+        # configuration restored without it opens the favourite or the only
+        # free unit. That can be a different device from the one the
         # session was recorded with, and attestation binds a signature to
         # the serial the handle reports -- so the substitution would be
         # invisible in the data and wrong in the verdict.
@@ -330,6 +392,7 @@ class GUSBamp(AmplifierSource):
             serial=serial,
             sampling_rate=sampling_rate,
             channel_count=channel_count,
+            channel_selection=selection,
             frame_size=frame_size,
             enable_trigger=enable_trigger,
             enable_counter=enable_counter,
@@ -338,23 +401,45 @@ class GUSBamp(AmplifierSource):
             shortcut_enabled=shortcut_enabled,
             bipolar_channels=bipolar_channels,
             edge_id=edge_id,
+            channel_types=channel_types,
             **kwargs,
+        )
+
+    @classmethod
+    def _counter_of(cls, selection, enable_counter) -> Optional[int]:
+        """The channel the counter replaces, where it reaches the stream.
+
+        Args:
+            selection: The device channels acquired, or None.
+            enable_counter: Whether the counter is on.
+
+        Returns:
+            ``COUNTER_CHANNEL`` where the counter is on and that channel
+            is acquired, else None.
+        """
+        if enable_counter and selection and cls.COUNTER_CHANNEL in selection:
+            return cls.COUNTER_CHANNEL
+        return None
+
+    def _counter_channel(self) -> Optional[int]:
+        """See AmplifierSource._counter_channel."""
+        return self._counter_of(
+            self.config.get(self.Configuration.OptionalKeys.CHANNEL_SELECTION),
+            self.config.get(self.Configuration.Keys.ENABLE_COUNTER),
         )
 
     def channel_units(self) -> Optional[list]:
         """One 'uV' per acquired channel (vendor/gds-headers's
         ``GDSClientAPI_gUSBamp.h``: ``GDS_GUSBAMP_SCALING.Offset`` is in
-        microvolts), None for the digital trigger when enabled, and
-        None for the arrival stamp. A channel enabling
-        ``enable_counter`` overwrites a measured channel at a position
-        this node does not track (see ``setup``'s docstring), so it is
-        still declared 'uV'."""
+        microvolts), None for the counter where channel 16 carries it,
+        None for the digital trigger when enabled, and None for the
+        arrival stamp."""
         n_eeg = self.scalar(self.config[self.Configuration.Keys.CHANNEL_COUNT])
         trigger = int(
             bool(self.config[self.Configuration.Keys.ENABLE_TRIGGER])
         )
         return (
-            ["uV"] * n_eeg
+            self._measured_units(n_eeg, "uV")
             + [None] * trigger
             + [None] * self.NUM_TIMELINE_CHANNELS
         )
@@ -376,12 +461,13 @@ class GUSBamp(AmplifierSource):
 
         Enabling the counter overwrites a measured channel rather than
         appending one, so it stays inside the measured block and the
-        trigger's position is unaffected either way. Its role is left as
-        signal: the driver does not report that a channel was overwritten,
-        and inferring the position from ``enable_counter`` would relabel a
-        real electrode -- measured, the counter reaches the stream only
-        when all 16 channels are acquired, and g.HIamp puts it somewhere
-        else again.
+        trigger's position is unaffected either way. The header says
+        which: channel 16, in the stream only where it is acquired. That
+        column is auxiliary; with fewer channels the counter is nowhere
+        and every column is a measurement.
+
+        The measured channels take their roles and types from
+        ``channel_types`` (``AmplifierSource.channel_description``).
 
         Args:
             data: Input data arrays (empty for source nodes).
@@ -395,18 +481,17 @@ class GUSBamp(AmplifierSource):
             bool(self.config[self.Configuration.Keys.ENABLE_TRIGGER])
         )
         stamped = self.NUM_TIMELINE_CHANNELS
+        appended = [Constants.ChannelRoles.TRIGGER] * trigger
+        appended += [Constants.ChannelRoles.TIMESTAMP] * stamped
         units = self.channel_units()
         for context in port_context_out.values():
             n_eeg = channels.channel_count(context)
-            roles = [Constants.ChannelRoles.SIGNAL] * n_eeg
-            roles += [Constants.ChannelRoles.TRIGGER] * trigger
-            roles += [Constants.ChannelRoles.TIMESTAMP] * stamped
             context[Constants.Keys.CHANNEL_COUNT] = n_eeg + trigger + stamped
             # Roles only. Naming the stamp would mean naming the
             # measured channels too, and an amplifier that reports no
             # montage has no names to give them; the stamp is found by
             # role, never by position or name.
-            context.update(channels.describe(roles))
+            context.update(self.channel_description(n_eeg, appended))
             apply_channel_units(context, units)
         return port_context_out
 

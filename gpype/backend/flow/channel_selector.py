@@ -16,7 +16,7 @@ PORT_OUT = Constants.Defaults.PORT_OUT
 
 
 class ChannelSelector(IONode):
-    """Selects channels by name, by role, or by position.
+    """Selects channels by name, by role, by type, or by position.
 
     Router addresses channels by position, which is what you want when
     wiring a pipeline and not what you want when a montage changes. This
@@ -24,11 +24,13 @@ class ChannelSelector(IONode):
 
         ChannelSelector(labels=["C3", "Cz", "C4"])
         ChannelSelector(roles=Constants.ChannelRoles.SIGNAL)
+        ChannelSelector(types=Constants.ChannelTypes.EMG)
         ChannelSelector(indices=[0, 2, 4], exclude=True)
 
     Selecting by role is the device-agnostic form: every amplifier
     appends different extras, and asking for the signal channels is the
-    same request on all of them.
+    same request on all of them. Selecting by type picks signal
+    channels by what they measure; one without a type counts as EEG.
 
     Every failure is raised at setup, i.e. when the pipeline starts and
     before a file or a socket exists. Skipping a channel that could not
@@ -42,7 +44,7 @@ class ChannelSelector(IONode):
     #: it: read one at a time they all look merely optional, so a form
     #: built from the catalog would offer three optional fields and
     #: produce a document that always fails.
-    ONE_OF = (("labels", "roles", "indices"),)
+    ONE_OF = (("labels", "roles", "indices", "types"),)
 
     class Configuration(IONode.Configuration):
         """Configuration class for ChannelSelector parameters."""
@@ -62,6 +64,8 @@ class ChannelSelector(IONode):
             ROLES = "roles"
             #: Channel indices to select
             INDICES = "indices"
+            #: Signal channel types to select
+            TYPES = "types"
 
     def __init__(
         self,
@@ -69,6 +73,7 @@ class ChannelSelector(IONode):
         roles: Optional[Union[str, list]] = None,
         indices: Optional[list] = None,
         exclude: bool = False,
+        types: Optional[Union[str, list]] = None,
         **kwargs,
     ):
         """Initialize the channel selector.
@@ -79,22 +84,30 @@ class ChannelSelector(IONode):
             roles: One role, or several, from Constants.ChannelRoles.
             indices: Channel positions to select. Also reorders.
             exclude: Invert the selection. Survivors keep input order.
+            types: One type, or several, from Constants.ChannelTypes.
+                Selects the signal channels of those types.
             **kwargs: Additional arguments for the parent IONode.
 
         Raises:
             ValueError: If not exactly one criterion is given, if it is
-                empty, or if it repeats an entry.
+                empty, if it repeats an entry, or if a type is not a
+                known one.
         """
-        given = [c for c in (labels, roles, indices) if c is not None]
+        given = [c for c in (labels, roles, indices, types) if c is not None]
         if len(given) != 1:
             raise ValueError(
-                "Give exactly one of 'labels', 'roles' or 'indices'."
+                "Give exactly one of 'labels', 'roles', 'indices' or "
+                "'types'."
             )
 
         if roles is not None and isinstance(roles, str):
             roles = [roles]
+        if types is not None and isinstance(types, str):
+            types = [types]
 
-        criterion = given[0] if not isinstance(given[0], str) else roles
+        criterion = next(
+            c for c in (labels, roles, indices, types) if c is not None
+        )
         if len(criterion) == 0:
             raise ValueError("The selection must not be empty.")
         if len(set(map(str, criterion))) != len(criterion):
@@ -111,6 +124,13 @@ class ChannelSelector(IONode):
             kwargs.setdefault(opt.ROLES, list(roles))
         if indices is not None:
             kwargs.setdefault(opt.INDICES, [int(x) for x in indices])
+        if types is not None:
+            if None in types:
+                raise ValueError(
+                    "types selects signal channels by type; None is not "
+                    "one."
+                )
+            kwargs.setdefault(opt.TYPES, channels.check_types(types))
 
         super().__init__(exclude=bool(exclude), **kwargs)
         self._selection = None  # Resolved channel positions
@@ -159,6 +179,21 @@ class ChannelSelector(IONode):
                     f"{sorted(set(present))}"
                 )
             return [i for i, r in enumerate(present) if r in wanted_roles]
+
+        wanted_types = self.config.get(opt.TYPES)
+        if wanted_types:
+            declared = channels.types_of(context) or [None] * count
+            present = {
+                i: channels.resolved_type(declared[i])
+                for i in channels.signal_channels(context).tolist()
+            }
+            missing = [t for t in wanted_types if t not in present.values()]
+            if missing:
+                raise ValueError(
+                    f"No signal channel is of type(s) {missing}. Present "
+                    f"types: {sorted(set(present.values()))}"
+                )
+            return [i for i, t in present.items() if t in wanted_types]
 
         wanted = self.config.get(opt.INDICES)
         out_of_range = [i for i in wanted if not 0 <= i < count]

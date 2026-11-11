@@ -21,7 +21,9 @@ class Marker(EventSource):
     The event is timestamped on the calling thread at the moment it is
     emitted, and placed onto the master timeline from that observation.
     Nothing is buffered or delayed, because a delay would move the event
-    away from when it actually happened.
+    away from when it actually happened. Code that knows the event
+    happened earlier -- a display flip, a device's own timestamp --
+    passes that instant as ``observed_at``.
     """
 
     def __init__(
@@ -58,17 +60,28 @@ class Marker(EventSource):
             **kwargs,
         )
 
-    def emit(self, value: Union[int, float, str]) -> None:
+    def emit(
+        self,
+        value: Union[int, float, str],
+        *,
+        observed_at: Optional[float] = None,
+    ) -> None:
         """Emit one marker.
 
         Args:
             value: A numeric code, or a name declared in ``codes``.
+            observed_at: When the event happened, in seconds on the
+                stamp clock (``gp.stamp_clock()``, or a device instant
+                mapped with ``gp.ClockOffset``). None stamps it now. See
+                :meth:`trigger` for what is refused.
 
         Raises:
             RuntimeError: Under server residency, where markers do not
                 originate -- the stimulus is presented on the edge -- and
                 on an edge this Marker is not assigned to.
             KeyError: If a name was given that is not in ``codes``.
+            ValueError: If *observed_at* lies in the future or further
+                back than the pipeline's event margin.
         """
         # Residency first, and the order is load-bearing. On a server the
         # markers arrive over the Link from the edge, whatever
@@ -107,4 +120,4 @@ class Marker(EventSource):
                     f"{sorted(self._codes)}"
                 )
             value = self._codes[value]
-        self.trigger(float(value))
+        self.trigger(float(value), observed_at=observed_at)

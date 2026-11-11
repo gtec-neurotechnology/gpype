@@ -9,20 +9,28 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import ioiocore as ioc
 import numpy as np
 
+from ...backend.core._private.controllable import controllable
 from ...backend.core.i_port import IPort
 from ...common._private import channels
 from ...common._private.naming import node_label
 from ...common.constants import Constants
-from ._validation import check_bounds
+from ._validation import as_number, check_bounds
 from .base.scope import Scope
 
 #: Default input port identifier
 PORT_IN = ioc.Constants.Defaults.PORT_IN
+
+
+class _View(NamedTuple):
+    """What the viewer looks at; replaced whole, never changed (D-NODE-21)."""
+
+    #: Amplitude scale, in microvolts.
+    amplitude_limit: float
 
 
 class SpectrumScope(Scope):
@@ -30,6 +38,8 @@ class SpectrumScope(Scope):
 
     Displays real-time frequency spectrum of input signals with configurable
     amplitude limits and averaging.
+
+    Control: ``amplitude_limit``, changed while the pipeline runs.
     """
 
     #: Default maximum amplitude for display scaling
@@ -108,13 +118,8 @@ class SpectrumScope(Scope):
         if num_averages is None:
             num_averages = self.DEFAULT_NUM_AVERAGES
 
-        check_bounds(
-            "amplitude_limit",
-            amplitude_limit,
-            self.MIN_AMPLITUDE_LIMIT,
-            self.MAX_AMPLITUDE_LIMIT,
-            unit="uV",
-        )
+        # The check set_control applies too (D-NODE-101).
+        amplitude_limit = self._checked_amplitude_limit(amplitude_limit)
 
         hidden_channels = channels.as_selection(
             [] if hidden_channels is None else hidden_channels,
@@ -139,6 +144,14 @@ class SpectrumScope(Scope):
             edge_id=edge_id,
             **kwargs,
         )
+        #: The view asked for, by set_control from any thread: one
+        #: immutable value, rebound whole (D-NODE-21). The configuration
+        #: keeps the authored one.
+        self._view = _View(amplitude_limit)
+        #: The _view last applied to the display, on the GUI thread.
+        self._view_drawn = self._view
+        #: Amplitude scale currently drawn, in microvolts.
+        self._amplitude_limit = amplitude_limit
         #: Maximum number of data points for plotting
         self._max_points: int = None
         #: Buffer for storing raw FFT data
@@ -239,7 +252,7 @@ class SpectrumScope(Scope):
         # from -- as BandPower does. Taking the rfft of the bin count
         # gave a 126-bin spectrum a 64-point axis, and pyqtgraph refused
         # every repaint.
-        window = (frame_size - 1) * 2
+        window = channels.spectrum_window(c)
         self._f_vec = np.fft.rfftfreq(window, 1 / sampling_rate)
         hidden_channels = self.config[
             self.Configuration.EmptyableKeys.HIDDEN_CHANNELS
@@ -264,6 +277,9 @@ class SpectrumScope(Scope):
         Called periodically by the widget timer to refresh the frequency
         domain visualization with averaged spectral data.
         """
+        # Before the data check: a view set by control is shown on the
+        # next refresh whether or not a frame has arrived.
+        self._apply_view()
 
         if not self._new_data:
             return
@@ -275,9 +291,7 @@ class SpectrumScope(Scope):
 
             # Create curves
             [self.add_curve() for _ in range(self._channel_count)]
-            amp_lim = self.config[self.Configuration.Keys.AMPLITUDE_LIMIT]
-            yl = f"EEG Amplitudes (0 ... {amp_lim} µV)"
-            self.set_labels(x_label="Frequency (Hz)", y_label=yl)
+            self._refresh_axis_labels()
             ticks = [
                 (
                     self._channel_count - i - 0.5,
@@ -297,8 +311,7 @@ class SpectrumScope(Scope):
             self._display_buffer = np.abs(self._display_buffer)
             self._new_data = False
 
-        ch_lim_key = self.Configuration.Keys.AMPLITUDE_LIMIT
-        ch_lim = self.config[ch_lim_key]
+        ch_lim = self._amplitude_limit
         for i in range(len(self._channel_vec)):
             d = self._channel_count - i - 0.5
             self._curves[i].setData(
@@ -312,6 +325,77 @@ class SpectrumScope(Scope):
         margin = fw * 0.0125
         xlim = (-margin, fw + margin)
         self._plot_item.setXRange(*xlim)
+
+    @classmethod
+    def _checked_amplitude_limit(cls, value):
+        """``amplitude_limit`` as kept, or refused; the constructor's check."""
+        value = as_number("amplitude_limit", value)
+        check_bounds(
+            "amplitude_limit",
+            value,
+            cls.MIN_AMPLITUDE_LIMIT,
+            cls.MAX_AMPLITUDE_LIMIT,
+            unit="uV",
+        )
+        return value
+
+    @controllable
+    def get_control(self) -> dict:
+        """Report the view: what set_control last asked for.
+
+        Callable from any thread, and on a scope built without Qt.
+
+        Returns:
+            ``amplitude_limit`` in microvolts.
+        """
+        return self._view._asdict()
+
+    @controllable
+    def set_control(self, arg: dict) -> dict:
+        """Change the amplitude scale while the pipeline runs.
+
+        Callable from any thread: the value is checked as the
+        constructor checks it, then the view is replaced in one
+        assignment, and the display and its axis show it on their next
+        refresh. The configuration keeps the authored value.
+
+        Args:
+            arg: The whole resulting view; the framework merges before
+                calling.
+
+        Returns:
+            The view now asked for.
+
+        Raises:
+            TypeError: If the value is not a number.
+            ValueError: If the value is outside its range; nothing is
+                changed then.
+        """
+        self._view = _View(
+            self._checked_amplitude_limit(arg["amplitude_limit"])
+        )
+        return self.get_control()
+
+    def _apply_view(self) -> None:
+        """Draw the view asked for, if it is not the one drawn. GUI thread."""
+        view = self._view
+        if view is self._view_drawn:
+            return
+        self._view_drawn = view
+        self._amplitude_limit = view.amplitude_limit
+        # Before the first frame there is no axis label to restate and
+        # nothing drawn to the old scale.
+        if self._curves is not None:
+            self._refresh_axis_labels()
+            self._new_data = True
+
+    def _refresh_axis_labels(self) -> None:
+        """State the axes, the y label with the amplitude drawn."""
+        amp_lim = self._amplitude_limit
+        self.set_labels(
+            x_label="Frequency (Hz)",
+            y_label=f"EEG Amplitudes (0 ... {amp_lim} µV)",
+        )
 
     def step(self, data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         """Process incoming FFT data and update buffer for averaging.

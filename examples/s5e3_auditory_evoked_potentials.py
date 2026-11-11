@@ -1,4 +1,4 @@
-"""Season 5, Episode 3: one tone a hundred times, and its average response.
+"""Season 5, Episode 3: one tone fifty times, and its average response.
 
 Windows only: it needs Paradigm Presenter, see Episode 1. The generator
 stands in for an amplifier; to record a person, uncomment one amplifier
@@ -15,11 +15,11 @@ CHANNELS = 8
 
 if __name__ == "__main__":
 
-    app = gp.MainApp()
+    app = gp.MainApp(grid_size=[2, 2])
     p = gp.Pipeline()
 
-    # amp = gp.BCICore(channel_count=CHANNELS)
-    # amp = gp.GNautilus(sampling_rate=250, channel_count=CHANNELS)
+    # amp = gp.BCICore(channel_selection=range(CHANNELS))
+    # amp = gp.GNautilus(sampling_rate=250, channel_selection=range(CHANNELS))
     amp = gp.Generator(sampling_rate=250, channel_count=CHANNELS,
                        signal_frequency=10, signal_amplitude=15,
                        noise_amplitude=10)
@@ -64,9 +64,9 @@ if __name__ == "__main__":
     p.connect(presenter, trigger[gp.Trigger.PORT_TRIGGER])
     p.connect(trigger, average)
 
-    app.add_widget(presenter)
-    app.add_widget(scope)
-    app.add_widget(average)
+    app.add_widget(presenter, grid_positions=[1, 2])
+    app.add_widget(scope, grid_positions=[3])
+    app.add_widget(average, grid_positions=[4])
 
     p.start()
     app.run()

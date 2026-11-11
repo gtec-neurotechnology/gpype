@@ -1,10 +1,11 @@
 """Season 4, Episode 11: every source recorded at launch, and replayed.
 
 Nothing in the pipeline changes: --save-as writes a run directory with
-one HDF5 file per source, named after the node, and --load-from replays
-it with no keyboard present. The two flags together are refused.
+one HDF5 file per source, named after the node; --load-from replays it
+with no keyboard present, and --replay-speed 4 four times as fast.
 """
 
+import threading
 from pathlib import Path
 
 import gpype as gp
@@ -15,7 +16,8 @@ if __name__ == "__main__":
     # pipeline below does not consult it
     launch = gp.LaunchConfig.get()
     if launch.load_from:
-        print(f"Replaying '{launch.load_from}'. Hands off the keyboard.")
+        print(f"Replaying '{launch.load_from}' at speed "
+              f"{launch.replay_speed:g}. Hands off the keyboard.")
     elif launch.save_as:
         print(f"Recording every source under '{launch.save_as}_*'.")
     else:
@@ -47,6 +49,17 @@ if __name__ == "__main__":
     app.add_widget(scope)
 
     p.start()
+
+    # A replay ends in silence, not a stop: this says when its last frame
+    # has crossed the pipeline, on a thread of its own so the window stays
+    # live. False if the window was closed first
+    def report():
+        if p.wait_until_replayed():
+            print("Replayed: every recorded frame has crossed the pipeline.")
+
+    if launch.load_from:
+        threading.Thread(target=report, daemon=True).start()
+
     app.run()
     p.stop()
     p.close()

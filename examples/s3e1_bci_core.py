@@ -12,8 +12,8 @@ if __name__ == "__main__":
     app = gp.MainApp()
     p = gp.Pipeline()
 
-    # The first amplifier found, at the rate it reports; serial= picks
-    # one when several are in range
+    # The amplifier opened last time, or the only one in range, at the
+    # rate it reports; serial= picks one when several are in range
     source = gp.BCICore(montage=MONTAGE)
 
     # 1-30 Hz keeps the brain rhythms and drops the drift below and the

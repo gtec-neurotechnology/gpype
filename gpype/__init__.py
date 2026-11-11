@@ -12,7 +12,7 @@ from .__version__ import __version__
 #: which changes on every release whether the surface moved or not.
 #: Bump the minor part when something is added, the major part when
 #: something already published changes shape or disappears.
-API_VERSION = "1.1"
+API_VERSION = "1.2"
 
 _LAZY_IMPORTS = {}
 
@@ -31,6 +31,7 @@ if TYPE_CHECKING:  # pragma: no cover
         allow_modules,
     )
     from .common._private.bundle import BundleError, MissingRequirementsError
+    from .common.clock import ClockOffset, stamp_clock
     from .common.constants import Constants
     from .common.diagnostics import deployment_report, set_licence_product
     from .common.document import canonicalize
@@ -51,6 +52,9 @@ _LAZY_IMPORTS.update(
         # What refuses a document's pins (D-CORE-116).
         "_installer": "RequirementError",
         "common.document": "canonicalize",
+        # The clock every stamp is on, for an event source that says
+        # when its event happened (D-TIME-79).
+        "common.clock": "stamp_clock",
         # What the licence gate would judge this process to be (D-CORE-131).
         "common.diagnostics": "deployment_report",
         "common.constants": "Constants",
@@ -77,6 +81,10 @@ _LAZY_SECOND_NAMES = {
     "InstallerError": "_installer",
     # Binds an application's own licence product (D-ENT-101).
     "set_licence_product": "common.diagnostics",
+    "EdgeNotAnswering": "backend.core._private.edge_control",
+    "EdgeAmbiguous": "backend.core._private.edge_control",
+    # Maps a device's clock onto the stamp clock (D-TIME-79).
+    "ClockOffset": "common.clock",
 }
 
 # ----------------------------------------------
@@ -84,6 +92,11 @@ _LAZY_SECOND_NAMES = {
 
 if TYPE_CHECKING:  # pragma: no cover
     from .backend.core._private.controllable import action, controllable
+    from .backend.core._private.edge_control import (
+        EdgeAmbiguous,
+        EdgeNotAnswering,
+        EdgeNotConnected,
+    )
     from .backend.core.i_node import INode
     from .backend.core.i_port import IPort
     from .backend.core.io_node import IONode
@@ -101,6 +114,10 @@ _LAZY_IMPORTS.update(
         # asserts every value is a str.
         "backend.core._private.controllable": "controllable",
         "backend.core": "action",
+        # What a server's control facade refuses with when the node runs
+        # on an edge that cannot answer (D-NODE-92); the other two are
+        # second names, above.
+        "backend.core._private.edge_control": "EdgeNotConnected",
         "backend.core.i_node": "INode",
         "backend.core.i_port": "IPort",
         "backend.core.io_node": "IONode",
@@ -154,6 +171,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from .backend.flow.epoch_average import EpochAverage
     from .backend.flow.epochs import Epochs
     from .backend.flow.framer import Framer
+    from .backend.flow.gate import Gate
     from .backend.flow.router import Router
     from .backend.flow.threshold import Threshold
     from .backend.flow.trigger import Trigger
@@ -165,6 +183,7 @@ _LAZY_IMPORTS.update(
         "backend.flow.epoch_average": "EpochAverage",
         "backend.flow.epochs": "Epochs",
         "backend.flow.framer": "Framer",
+        "backend.flow.gate": "Gate",
         "backend.flow.router": "Router",
         "backend.flow.threshold": "Threshold",
         "backend.flow.trigger": "Trigger",

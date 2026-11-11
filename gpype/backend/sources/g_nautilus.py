@@ -8,10 +8,15 @@ import numpy as np
 
 from ...common._private import channels, driver_usage
 from ...common.constants import Constants
+from .base import favourite
 from .base.amplifier_source import (
     AmplifierSource,
     apply_channel_units,
     as_whole_number,
+    channel_selection_of,
+    channel_types_of,
+    check_channel_types,
+    driver_selection,
     opens_no_device,
     unopened_shape,
 )
@@ -20,6 +25,8 @@ from .base.amplifier_source import (
 PORT_OUT = Constants.Defaults.PORT_OUT
 #: Default input port identifier
 PORT_IN = Constants.Defaults.PORT_IN
+
+_ROLES = Constants.ChannelRoles
 
 # Attempts at opening the device, and the pause between them. The GDS
 # connect to a g.Nautilus fails now and then with "Couldn't open
@@ -76,10 +83,22 @@ def _not_listed(error: Exception) -> bool:
 
 
 class GNautilus(AmplifierSource):
-    """g.Nautilus EEG amplifier for real-time data acquisition.
+    """g.Nautilus wireless EEG headset, through the g.tec Device Service.
 
-    Interface to g.tec's g.Nautilus wireless EEG amplifier system.
+    Acquires the headset's EEG channels, up to 64, at 250 or 500 Hz,
+    with the device's own noise reduction and common average reference
+    on request. After them it can append, in this order, a 3-axis
+    accelerometer (in g), a sample counter, link quality and battery
+    level (in %), a digital input and a validation flag, each only where
+    enabled. Like every amplifier node it stamps each block with
+    the time it reached this computer, attests the device as genuine
+    g.tec hardware, and offers OSCAR artifact removal (``enable_oscar``),
+    a choice of channels (``channel_selection``) and channel types for
+    electrodes that measure something other than EEG (``channel_types``).
     """
+
+    #: See AmplifierSource.FAVOURITE_KIND.
+    FAVOURITE_KIND = "GNautilus"
 
     # One channel appended after the device's own, carrying the
     # instant each block was first seen on this host.
@@ -152,41 +171,62 @@ class GNautilus(AmplifierSource):
 
             #: The serial of the unit that opened, wherever one did. A
             #: process that opens no device -- a server, or a replay --
-            #: keeps None, which means what it meant to the author:
-            #: whichever amplifier answers first.
+            #: keeps None, which means what it meant to the author: the
+            #: unit opened last time, or the only one.
             SERIAL = "serial"
             #: The sensitivity the device reported, wherever one opened.
             #: None where none opened -- a server, a replay -- means the
             #: driver's own choice, the device's lowest.
             SENSITIVITY = "sensitivity"
 
-    # Channels each enabled extra appends after the measured ones.
+    # Channels each enabled extra appends after the measured ones, in
+    # the order the driver appends them. The vendor header
+    # (``vendor/gds-headers/GDSClientAPI_gNautilus.h`` in gtec-gds-dev,
+    # AccelerationData to ValidationIndicator) appends each extra to the
+    # one before it, and gtec_gds's ``IndexAfter`` counts a frame's
+    # columns in the same order, an extra that is off taking none. Every
+    # list built by walking this dict -- the roles in setup, the units
+    # in channel_units -- is therefore in column order (D-NODE-108).
     EXTRA_CHANNELS = {
-        Configuration.Keys.ENABLE_DI: 1,
         Configuration.Keys.ACCELERATION_DATA: 3,
+        Configuration.Keys.ENABLE_COUNTER: 1,
         Configuration.Keys.LINK_QUALITY: 1,
         Configuration.Keys.BATTERY_LEVEL: 1,
+        Configuration.Keys.ENABLE_DI: 1,
         Configuration.Keys.VALIDATION_INDICATOR: 1,
     }
 
-    #: Unit of each extra's channel(s), from the vendor header
-    #: (``vendor/gds-headers/GDSClientAPI_gNautilus.h`` in
-    #: gtec-gds-dev): acceleration is +/- 6 g, link quality and battery
-    #: level are 0-100 percent, and the digital input and validation
-    #: indicator are bit-encoded flags with no physical unit.
+    #: Unit of each extra's channel(s), from the vendor header:
+    #: acceleration is +/- 6 g, link quality and battery level are 0-100
+    #: percent, the counter is the number of the current sample, and the
+    #: digital input and validation indicator are bit-encoded flags. The
+    #: last three have no physical unit.
     EXTRA_CHANNEL_UNITS = {
-        Configuration.Keys.ENABLE_DI: [None],
         Configuration.Keys.ACCELERATION_DATA: ["g", "g", "g"],
+        Configuration.Keys.ENABLE_COUNTER: [None],
         Configuration.Keys.LINK_QUALITY: ["%"],
         Configuration.Keys.BATTERY_LEVEL: ["%"],
+        Configuration.Keys.ENABLE_DI: [None],
         Configuration.Keys.VALIDATION_INDICATOR: [None],
+    }
+
+    #: Role of each extra's channel(s): the digital input is a trigger,
+    #: link quality and the validation indicator are quality, the
+    #: accelerometer, the counter and battery level auxiliary.
+    EXTRA_CHANNEL_ROLES = {
+        Configuration.Keys.ACCELERATION_DATA: [_ROLES.AUXILIARY] * 3,
+        Configuration.Keys.ENABLE_COUNTER: [_ROLES.AUXILIARY],
+        Configuration.Keys.LINK_QUALITY: [_ROLES.QUALITY],
+        Configuration.Keys.BATTERY_LEVEL: [_ROLES.AUXILIARY],
+        Configuration.Keys.ENABLE_DI: [_ROLES.TRIGGER],
+        Configuration.Keys.VALIDATION_INDICATOR: [_ROLES.QUALITY],
     }
 
     def __init__(
         self,
         serial: str = None,
         sampling_rate: float = None,
-        channel_count: int = None,
+        channel_selection: Optional[list] = None,
         frame_size: int = None,
         sensitivity: float = None,
         enable_di: bool = None,
@@ -199,18 +239,26 @@ class GNautilus(AmplifierSource):
         validation_indicator: bool = None,
         enable_oscar: bool = False,
         edge_id: Optional[str] = None,
+        channel_types: Optional[dict] = None,
+        channel_count: int = None,
         **kwargs,
     ):
         """Initialize g.Nautilus amplifier interface.
 
         Args:
-            serial: Device serial number. Uses first available if None.
+            serial: Device serial number. If None, the unit opened last
+                time where it is free, else the only free one;
+                several are refused as ambiguous.
             sampling_rate: Sampling frequency in Hz (250 or 500).
-            channel_count: Number of EEG channels to acquire.
+            channel_selection: EEG channels to acquire, 0-based and
+                ascending. Defaults to every channel the headset has.
+                The device may refuse a selection that is not
+                contiguous, or too many channels, at some rates.
             frame_size: Samples per data frame (NumberOfScans).
             sensitivity: Channel sensitivity (get_supported_sensitivities()).
             enable_di: Enable digital I/O channel.
-            enable_counter: Enable counter channel.
+            enable_counter: Enable the sample counter channel, appended
+                after the accelerometer.
             noise_reduction: Enable noise reduction.
             car: Enable Common Average Reference.
             acceleration_data: Enable accelerometer data (adds 3 channels).
@@ -221,13 +269,21 @@ class GNautilus(AmplifierSource):
             edge_id: Which edge runs this node, matched against the
                 edge process's --edge-id. None, the default, is every
                 edge; ignored when the pipeline is not distributed.
+            channel_types: What acquired channels measure where it is
+                not EEG, keyed by a type from Constants.ChannelTypes or
+                by 'trigger' or 'auxiliary', e.g. ``{"eog": [0, 1]}``.
+                Channel numbers as in channel_selection. Channels not
+                named are EEG.
+            channel_count: Deprecated; the first N channels, i.e.
+                ``channel_selection=range(N)``.
             **kwargs: Additional parameters for AmplifierSource.
 
         Raises:
-            NotImplementedError: If not running on Windows.
             RuntimeError: If GDS library unavailable or device init fails.
-            ValueError: If the sampling rate, frame size or channel
-                count is not a whole number.
+            ValueError: If the sampling rate or frame size is not a
+                whole number, if the channel selection is not valid, or
+                if channel_types has an unknown key, names a channel
+                twice or one not acquired.
         """
         # No platform guard, deliberately. The refusal that stood here
         # said the driver was Windows-only, and it had outlived the
@@ -259,14 +315,22 @@ class GNautilus(AmplifierSource):
         sampling_rate = as_whole_number(sampling_rate, "sampling_rate")
         frame_size = as_whole_number(frame_size, "frame_size")
         channel_count = as_whole_number(channel_count, "channel_count")
+        selection = channel_selection_of(channel_selection, channel_count)
+        # Before the device is opened; what needs the acquired channels
+        # is checked once they are known, below.
+        channel_types = channel_types_of(channel_types)
 
         # The validation indicator is the only evidence of a lost headset
         # link (see LINK_ERROR_S), so it is opened even when not asked
-        # for, and stripped again before the block goes out. Only where
-        # its column is certain: with no other extra enabled it is the
-        # sole appended channel. With several, g.NEEDaccess decides their
-        # order (see setup), so it is watched only when the user asked for
-        # it, and nothing is added behind their other extras.
+        # for, and stripped again before the block goes out -- where no
+        # other extra is enabled, so that it is the sole appended
+        # channel. Asked for, it is watched beside any others: the vendor
+        # header appends it last of all (EXTRA_CHANNELS), so wherever it
+        # is opened it is the frame's last column, and _note_validity
+        # checks that column holds flags. Nothing is opened unasked
+        # behind a user's other extras until a device run has confirmed
+        # the header's order (D-NODE-108): a hidden column stripped from
+        # the wrong place would take one of theirs.
         requested = bool(validation_indicator)
         others = any(
             bool(x)
@@ -292,6 +356,7 @@ class GNautilus(AmplifierSource):
             # comes from the arguments (unopened_shape), an unset flag
             # takes the value the driver gives None, and the serial and
             # the sensitivity stay as given.
+            channel_count = None if selection is None else len(selection)
             sampling_rate, channel_count, frame_size = unopened_shape(
                 self, sampling_rate, channel_count, frame_size
             )
@@ -320,10 +385,18 @@ class GNautilus(AmplifierSource):
                     "GDS library is not installed."
                 ) from e
 
+            # No serial given: the favourite where it is free, else the one
+            # free g.Nautilus, else refused (D-NODE-77). None listed leaves
+            # the choice, and the report of absence, to the driver.
+            if serial is None:
+                serial = self._choose_serial(
+                    favourite.gds_available("DEVICE_TYPE_GNAUTILUS")
+                )
+
             open_kwargs = dict(
                 serial=serial,
                 sampling_rate=sampling_rate,
-                channel_count=channel_count,
+                channel_selection=selection,
                 frame_size=frame_size,
                 sensitivity=sensitivity,
                 enable_di=enable_di,
@@ -343,16 +416,26 @@ class GNautilus(AmplifierSource):
 
             # Update parameters with actual device configuration
             serial = self._device.serial_number
+            self._remember_serial(serial)
             # Pinned to the unit that actually opened, so a bench with
             # two amplifiers of this model reopens the same one after a
-            # stop(). See AmplifierSource._reopen_device.
+            # stop(). See AmplifierSource._reopen_device. The channels
+            # are pinned too: the port is as wide as the first open.
+            #
+            # Read back rather than taken from the argument: left to
+            # the driver, it is every channel the headset has. Until
+            # gtec_gds 1.8.0 that default was the 64 slots of
+            # g.NEEDaccess's channel array, on a 16-channel headset
+            # that streamed 16, and OSCAR failed on the first frame.
+            selection = driver_selection(self._device)
             open_kwargs["serial"] = serial
+            open_kwargs["channel_selection"] = selection
             self._device_factory = functools.partial(
                 _open,
                 functools.partial(gds.GNautilus, **open_kwargs),
                 reopen=True,
             )
-            channel_count = self._device.channel_count
+            channel_count = len(selection)
             frame_size = self._device.frame_size
             sensitivity = self._device.sensitivity
             enable_di = self._device.enable_di
@@ -370,8 +453,12 @@ class GNautilus(AmplifierSource):
                 validation_indicator = False
 
         # channel_count stays the channels the device exposes as
-        # Channels; setup() appends the extras on the port. The counter
-        # replaces channel 1 rather than adding one.
+        # Channels; setup() appends the extras on the port, the counter
+        # among them. A g.Nautilus appends its counter rather than
+        # writing it over a measured channel, as a g.USBamp or g.HIamp
+        # does, so channel_types has no measured channel of its to
+        # refuse (_counter_channel stays None).
+        check_channel_types(channel_types, selection, device=self._device)
 
         # Set up data callback for real-time streaming
         if self._device is not None:
@@ -381,7 +468,7 @@ class GNautilus(AmplifierSource):
         #
         # The serial is the one the device reported, not the one that was
         # asked for, and it is stored: a configuration restored without it
-        # opens whichever amplifier happens to be first, which is a
+        # opens the favourite or the only free unit, which can be a
         # different device from the one the session was recorded with.
         # That substitution leaves no trace in the data, and attestation
         # binds a signature to the serial the handle reports, so the
@@ -391,6 +478,7 @@ class GNautilus(AmplifierSource):
             serial=serial,
             sampling_rate=sampling_rate,
             channel_count=channel_count,
+            channel_selection=selection,
             frame_size=frame_size,
             sensitivity=sensitivity,
             enable_di=enable_di,
@@ -402,16 +490,21 @@ class GNautilus(AmplifierSource):
             battery_level=battery_level,
             validation_indicator=validation_indicator,
             edge_id=edge_id,
+            channel_types=channel_types,
             **kwargs,
         )
 
+    def _enabled_extras(self) -> list:
+        """The extras this node appends, as configuration keys, in the
+        order of their columns (see :attr:`EXTRA_CHANNELS`)."""
+        return [k for k in self.EXTRA_CHANNELS if self.config.get(k)]
+
     def channel_units(self) -> Optional[list]:
         """One 'uV' per EEG channel, each enabled extra's own unit, None
-        for the arrival stamp -- see :meth:`EXTRA_CHANNEL_UNITS`."""
+        for the arrival stamp -- see :attr:`EXTRA_CHANNEL_UNITS`."""
         n_eeg = self.scalar(self.config[self.Configuration.Keys.CHANNEL_COUNT])
-        enabled = [k for k in self.EXTRA_CHANNELS if self.config.get(k)]
         units = ["uV"] * n_eeg
-        for key in enabled:
+        for key in self._enabled_extras():
             units += self.EXTRA_CHANNEL_UNITS[key]
         units += [None] * self.NUM_TIMELINE_CHANNELS
         return units
@@ -421,35 +514,22 @@ class GNautilus(AmplifierSource):
     ) -> dict[str, dict]:
         """Separate the measured channels from the appended extras.
 
-        Digital input, accelerometer, link quality, battery level and
-        validation indicator are appended after the measured channels.
-        Marking them keeps a filter from processing them as if they were
-        EEG, which is otherwise invisible: a filtered battery level is
-        still a plausible-looking number.
+        The extras follow the measured channels in the order the driver
+        appends them (:attr:`EXTRA_CHANNELS`): accelerometer, counter,
+        link quality, battery level, digital input, validation
+        indicator, each only where enabled. Marking them keeps a filter
+        from processing them as if they were EEG, which is otherwise
+        invisible: a filtered battery level is still a plausible-looking
+        number.
 
-        The digital input is named as a trigger when it is the only extra
-        enabled, because then its position is fixed whatever order the
-        driver uses. With several enabled the order matters and is
-        decided inside g.NEEDaccess: it cannot be derived from the
-        channel arithmetic here, which only ever adds to a total.
-        Guessing it would attach roles to the wrong channels, and a wrong
-        role is not merely uninformative - it is acted on.
-
-        Link quality and the validation indicator are marked auxiliary
-        rather than quality, even though that is what they report. Sync
-        consumes the quality role, so naming them that way would delete
-        channels the user switched on deliberately.
-
-        The counter is a further known gap: enabling it replaces one of
-        the measured channels rather than appending one, and which one is
-        not exposed here, so it stays in the measured block exactly as it
-        has always been.
+        Each extra takes its own role: the digital input is a trigger,
+        link quality and the validation indicator are quality, the
+        accelerometer, the counter and battery level auxiliary. Sync
+        carries a quality channel on a stream without an index, as this
+        one is, so both reach the nodes downstream.
 
         The arrival stamp is appended after every extra, and counted
-        apart from them. It has to be: the lone-digital-input branch
-        below turns on there being exactly one extra, and counting the
-        stamp as a second one would silently demote a real trigger to
-        auxiliary.
+        apart from them.
 
         Args:
             data: Input data arrays (empty for source nodes).
@@ -459,13 +539,14 @@ class GNautilus(AmplifierSource):
             Output port contexts describing the channel layout.
         """
         port_context_out = super().setup(data, port_context_in)
-        keys = self.Configuration.Keys
         roles_c = Constants.ChannelRoles
 
-        # Every block appended after the measured channels.
-        enabled = [k for k in self.EXTRA_CHANNELS if self.config.get(k)]
-        n_extra = sum(self.EXTRA_CHANNELS[k] for k in enabled)
-        only_di = enabled == [keys.ENABLE_DI]
+        # Every channel appended after the measured ones, in column order.
+        extra_roles = [
+            role
+            for key in self._enabled_extras()
+            for role in self.EXTRA_CHANNEL_ROLES[key]
+        ]
         stamped = self.NUM_TIMELINE_CHANNELS
         units = self.channel_units()
 
@@ -473,20 +554,15 @@ class GNautilus(AmplifierSource):
             # The configuration counts the channels handed to the
             # driver; the extras and the stamp are added here.
             n_eeg = channels.channel_count(context)
-            extra_role = (
-                roles_c.TRIGGER
-                if only_di and n_extra == 1
-                else roles_c.AUXILIARY
-            )
-            roles = [roles_c.SIGNAL] * n_eeg
-            roles += [extra_role] * n_extra
-            roles += [roles_c.TIMESTAMP] * stamped
-            context[Constants.Keys.CHANNEL_COUNT] = n_eeg + n_extra + stamped
+            appended = list(extra_roles)
+            appended += [roles_c.TIMESTAMP] * stamped
+            context[Constants.Keys.CHANNEL_COUNT] = n_eeg + len(appended)
             # Roles only. Naming the stamp would mean naming the
             # measured channels too, and an amplifier that reports no
             # montage has no names to give them; the stamp is found by
-            # role, never by position or name.
-            context.update(channels.describe(roles))
+            # role, never by position or name. The measured channels
+            # take theirs from channel_types.
+            context.update(self.channel_description(n_eeg, appended))
             apply_channel_units(context, units)
         return port_context_out
 
@@ -534,6 +610,8 @@ class GNautilus(AmplifierSource):
         # Sync reads it back from.
         arrival = channels.wrap_time(channels.stamp_clock())
         if self._watch_link:
+            # Last: the vendor header appends the validation indicator
+            # after every other extra (EXTRA_CHANNELS).
             self._note_validity(data[:, -1])
             if self._strip_validation:
                 data = data[:, :-1]

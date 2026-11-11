@@ -92,6 +92,11 @@ def collect(
         meta["channel_labels"] = channels.labels_of(context)
     if channels.has_roles(context):
         meta["channel_roles"] = channels.roles_of(context)
+    # By the unit rule below: only a list with one type per channel. An
+    # additive field, which a reader that predates it ignores; it reads
+    # the channel as signal, i.e. EEG, as it always has.
+    if channels.has_types(context):
+        meta["channel_types"] = channels.types_of(context)
 
     exact = context.get(Constants.Keys.SAMPLING_RATE_EXACT)
     if exact is not None:

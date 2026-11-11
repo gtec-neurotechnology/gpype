@@ -155,9 +155,9 @@ class BandPower(IONode):
         # short (found 2026-09-26, examples-4-0-1.md).
         frame_rate = context.get(Constants.Keys.FRAME_RATE)
 
-        # An FFT emits the one-sided spectrum of a window, so the window
-        # length follows from the bin count and gives back the axis.
-        window = (bins - 1) * 2
+        # An FFT emits the one-sided spectrum of a window, and declares
+        # that window beside the bin count; it gives back the axis.
+        window = channels.spectrum_window(context)
         freqs = np.fft.rfftfreq(window, 1.0 / rate)
 
         bands = self.config[self.Configuration.Keys.BANDS]
@@ -190,9 +190,20 @@ class BandPower(IONode):
         # anything else declares no rate rather than a wrong one.
         out[Constants.Keys.SAMPLING_RATE] = frame_rate
         out.pop(Constants.Keys.SAMPLING_RATE_EXACT, None)
+        # A row is band powers, not a spectrum.
+        out.pop(Constants.Keys.SPECTRUM_WINDOW, None)
+        # Each output keeps its input channel's type.
+        types = channels.types_of(context)
+        if types is not None:
+            types = [kind for kind in types for _ in bands]
+        elif context.get(Constants.Keys.CHANNEL_TYPES) is not None:
+            out[Constants.Keys.CHANNEL_TYPES] = None
         out.update(
             channels.describe(
-                [Constants.ChannelRoles.SIGNAL] * len(labels), labels, None
+                [Constants.ChannelRoles.SIGNAL] * len(labels),
+                labels,
+                None,
+                types,
             )
         )
         # Each output is a power, in its input channel's unit squared,

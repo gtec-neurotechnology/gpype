@@ -7,6 +7,7 @@ import numpy as np
 from ...common._private import channels
 from ...common._private.naming import node_label
 from ...common.constants import Constants
+from ..core._private.controllable import action
 from ..core.i_port import IPort
 from ..core.io_node import IONode
 from ..core.o_port import OPort
@@ -15,6 +16,23 @@ from ..core.o_port import OPort
 PORT_IN = Constants.Defaults.PORT_IN
 #: Default output port identifier
 PORT_OUT = Constants.Defaults.PORT_OUT
+
+
+class _Running:
+    """One average's state, replaced whole by a reset.
+
+    Held together so that ``reset()`` rebinds one name (D-NODE-21):
+    ``step()`` reads it once per epoch and never sees a new count with
+    an old sum.
+    """
+
+    __slots__ = ("accumulator", "history", "n", "rejected")
+
+    def __init__(self):
+        self.accumulator = None  # Running sum, or the average itself
+        self.history = None  # Recent epochs, for MOVING
+        self.n = 0  # Epochs accepted so far
+        self.rejected = 0  # Epochs discarded so far
 
 
 class EpochAverage(IONode):
@@ -138,27 +156,30 @@ class EpochAverage(IONode):
         )
 
         super().__init__(mode=mode, **kwargs)
-        self._accumulator = None  # Running sum, or the average itself
-        self._history = None  # Recent epochs, for MOVING
-        self._n = 0  # Epochs accepted so far
-        self._rejected = 0  # Epochs discarded so far
+        self._running = _Running()
 
     @property
     def accepted(self) -> int:
         """Number of epochs averaged in so far."""
-        return self._n
+        return self._running.n
 
     @property
     def rejected(self) -> int:
         """Number of epochs discarded by the rejection limits."""
-        return self._rejected
+        return self._running.rejected
 
-    def reset(self) -> None:
-        """Discard the average and start again."""
-        self._accumulator = None
-        self._history = None
-        self._n = 0
-        self._rejected = 0
+    @action
+    def reset(self, arg: Optional[dict] = None) -> None:
+        """Discard the average and start again.
+
+        An action, so a controlling process can start a fresh average
+        while the pipeline runs, e.g. when a closed gate reopens. Safe
+        to repeat. The next epoch is averaged alone.
+
+        Args:
+            arg: Unused; an action takes a dict.
+        """
+        self._running = _Running()
 
     def setup(
         self, data: dict[str, np.ndarray], port_context_in: dict[str, dict]
@@ -247,42 +268,48 @@ class EpochAverage(IONode):
         if epoch is None:
             return None
 
+        # Read once: a reset rebinds _running, and this epoch completes
+        # on the state it started on rather than on half of each.
+        running = self._running
+
         epoch = np.asarray(epoch, dtype=Constants.DATA_TYPE)
         if self._rejects(epoch):
-            self._rejected += 1
+            running.rejected += 1
             return None
 
         mode = self.config[self.Configuration.Keys.MODE]
         count = self.config.get(self.Configuration.OptionalKeys.COUNT)
 
         if mode == self.CUMULATIVE:
-            if self._accumulator is None:
-                self._accumulator = np.zeros_like(epoch)
-            self._accumulator += epoch
-            self._n += 1
-            average = self._accumulator / self._n
+            if running.accumulator is None:
+                running.accumulator = np.zeros_like(epoch)
+            running.accumulator += epoch
+            running.n += 1
+            average = running.accumulator / running.n
         elif mode == self.MOVING:
-            if self._history is None:
-                self._history = []
-            self._history.append(epoch)
-            if len(self._history) > count:
-                self._history.pop(0)
-            self._n = len(self._history)
-            average = np.mean(self._history, axis=0)
+            if running.history is None:
+                running.history = []
+            running.history.append(epoch)
+            if len(running.history) > count:
+                running.history.pop(0)
+            running.n = len(running.history)
+            average = np.mean(running.history, axis=0)
         else:
             # Weight the newest epoch by 1/count, which converges on the
             # same average while forgetting old trials smoothly.
             alpha = 1.0 / count
-            if self._accumulator is None:
-                self._accumulator = epoch.copy()
+            if running.accumulator is None:
+                running.accumulator = epoch.copy()
             else:
-                self._accumulator += alpha * (epoch - self._accumulator)
-            self._n += 1
-            average = self._accumulator
+                running.accumulator += alpha * (epoch - running.accumulator)
+            running.n += 1
+            average = running.accumulator
 
         return {
             PORT_OUT: average.astype(Constants.DATA_TYPE),
-            self.PORT_COUNT: np.array([[self._n]], dtype=Constants.DATA_TYPE),
+            self.PORT_COUNT: np.array(
+                [[running.n]], dtype=Constants.DATA_TYPE
+            ),
         }
 
     def process(self, data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:

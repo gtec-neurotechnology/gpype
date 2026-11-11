@@ -5,6 +5,7 @@ import os
 import platform
 import subprocess
 import sys
+import threading
 import warnings
 from pathlib import Path
 
@@ -78,33 +79,50 @@ class MainApp:
     #: resolves them.
     _waiting: list = []
 
+    #: MainApps whose run() is in Qt's event loop; end_run() ends them.
+    _running: list = []
+
     #: An end_run() that came before any run() was waiting, kept for the
     #: next one. A new MainApp -- the next script -- forgets it.
     _ended_early: bool = False
 
+    #: Held while end_run() reads who is waiting and sets _ended_early,
+    #: and while run() registers and reads it, so a Stop racing run() is
+    #: seen by exactly one of them (D-NODE-102).
+    _end_lock = threading.Lock()
+
     @classmethod
     def end_run(cls) -> bool:
-        """End a run() that is waiting in a browser's Web Worker.
+        """End a waiting run(), from any thread.
 
-        The host's counterpart of closing the window. A worker has none,
-        so run() waits there until the page ends it -- its Stop button,
-        through the worker's message handler -- and the script carries
-        on with ``p.stop()`` as on a desktop. A Stop that comes before
-        run() waits -- while the script awaits something on its way to
-        it -- is kept, and that run() returns at once.
+        The host's counterpart of closing the window, and the only one
+        where closing does not reach: a window embedded in another
+        process's (``QWindow::fromWinId``) ignores the close its host
+        sends, and a browser's Web Worker has no window. On a desktop,
+        every window of a running MainApp is closed and its run()
+        returns; in a worker, run() waits until the page ends it -- its
+        Stop button, through the worker's message handler. Either way
+        the script carries on with ``p.stop()``. A Stop that comes
+        before run() waits is kept, and that run() returns at once. A
+        server's run() with threads waits on its console instead, which
+        this does not reach.
 
         Returns:
             bool: True if a run() was waiting and now returns; False if
             none was, and the next one will not wait.
         """
         # MainApp's names, not cls's: a subclass must end the same runs.
-        waiting, MainApp._waiting = MainApp._waiting, []
-        ended = False
-        for future in waiting:
-            if not future.done():
-                future.set_result(None)
+        with MainApp._end_lock:
+            waiting, MainApp._waiting = MainApp._waiting, []
+            ended = False
+            for future in waiting:
+                if not future.done():
+                    future.set_result(None)
+                    ended = True
+            for app in list(MainApp._running):
+                app._end_desktop_run()
                 ended = True
-        MainApp._ended_early = not ended
+            MainApp._ended_early = not ended
         return ended
 
     def __init__(
@@ -116,8 +134,12 @@ class MainApp:
         prevent_sleep: bool = True,
         theme: str = _theme.DARK,
         icon: str | Path | None = None,
+        window_per_widget: bool = False,
     ):
         """Initialize the main application with window and widget management.
+
+        Under SERVER residency nothing is built: the application shows
+        no widget, has no window, and run() blocks until stopped.
 
         Args:
             caption: Window title text displayed in the title bar.
@@ -139,18 +161,40 @@ class MainApp:
                 taskbar button. If None, the one a build names in
                 ``GPYPE_APP_ICON``, else g.Pype's. See
                 gpype.frontend.identity.
+            window_per_widget: Give each widget added its own top-level
+                window instead of a place in one window's grid, for a
+                host that embeds the windows one by one (window_of).
+                Each window takes the size ``position`` gives and the
+                widget's name as its title; ``grid_size`` and
+                ``grid_positions`` are ignored. False, the default, is
+                the grid.
+
+        Raises:
+            TypeError: If window_per_widget is not a bool.
         """
+        if not isinstance(window_per_widget, bool):
+            raise TypeError(
+                "window_per_widget must be True or False; got "
+                f"{type(window_per_widget).__name__}."
+            )
         config = LaunchConfig.get()
         self._is_server = config.residency == Constants.Residency.SERVER
+        self._window_per_widget = window_per_widget
+        #: Each widget's own window, in window-per-widget mode, in the
+        #: order of _widgets.
+        self._windows: list = []
+        # A Stop meant for a previous script's run() is not this one's.
+        with MainApp._end_lock:
+            MainApp._ended_early = False
 
         if self._is_server:
             # Server residency: no GUI — empty hull
             self._widgets = []
-            # A Stop meant for a previous script's run() is not this one's.
-            MainApp._ended_early = False
             return
 
         _require_gui()
+        #: The grid's window; None in window-per-widget mode.
+        self._window = None
 
         from PySide6.QtWidgets import (
             QApplication,
@@ -187,9 +231,11 @@ class MainApp:
         self._prevent_sleep = prevent_sleep
         self._sleep_prevention_active = False
 
-        # Create and configure main window
-        self._window = QMainWindow()
-        self._window.setWindowTitle(caption)
+        # Create and configure main window; in window-per-widget mode
+        # add_widget builds one for each widget instead.
+        if not window_per_widget:
+            self._window = QMainWindow()
+            self._window.setWindowTitle(caption)
 
         # The application's icon, application-wide so that every window
         # and the taskbar button carry it; a host's QApplication keeps
@@ -198,13 +244,22 @@ class MainApp:
             self._app, icon, default=Path(__file__).parent / self.ICON_PATH
         )
         if qicon is not None:
-            self._window.setWindowIcon(qicon)
+            if self._window is not None:
+                self._window.setWindowIcon(qicon)
             if app is None or self._app.windowIcon().isNull():
                 self._app.setWindowIcon(qicon)
 
         # Configure window geometry
         if position is None:
             position = MainApp.DEFAULT_POSITION
+        # Kept for the windows add_widget builds, one per widget.
+        self._caption = caption
+        self._qicon = qicon
+        self._position = list(position)
+        if window_per_widget:
+            self._layout = None
+            self._app.aboutToQuit.connect(_weak_slot(self._on_quit))
+            return
         self._window.setGeometry(*position)
 
         # Create central widget and layout system
@@ -223,7 +278,8 @@ class MainApp:
         """Add a widget to the application layout and management system.
 
         Registers the widget for lifecycle management and adds it to the
-        main window's grid layout. Widget will be automatically started
+        main window's grid layout, or to a window of its own in
+        window-per-widget mode. Widget will be automatically started
         during run() and terminated during shutdown.
 
         Args:
@@ -231,7 +287,8 @@ class MainApp:
                 Must inherit from the base Widget class.
             grid_positions: List of grid positions (1-indexed) to span.
                 For a 3x3 grid: [1,2,3] spans top row, [1,4,7] spans left col.
-                If None, adds to next available position.
+                If None, adds to next available position. Ignored in
+                window-per-widget mode.
         """
         if self._is_server:
             return
@@ -247,6 +304,20 @@ class MainApp:
 
         # Register widget for lifecycle management
         self._widgets.append(widget)
+
+        if self._window_per_widget:
+            from PySide6.QtWidgets import QMainWindow
+
+            window = QMainWindow()
+            name = getattr(widget, "name", None)
+            title = name if isinstance(name, str) and name else self._caption
+            window.setWindowTitle(title)
+            if self._qicon is not None:
+                window.setWindowIcon(self._qicon)
+            window.resize(*self._position[2:4])
+            window.setCentralWidget(widget.widget)
+            self._windows.append(window)
+            return
 
         if grid_positions is None:
             # Auto-placement: find next available position
@@ -270,6 +341,76 @@ class MainApp:
             self._layout.addWidget(
                 widget.widget, start_row, start_col, row_span, col_span
             )
+
+    @property
+    def window(self):
+        """The main window, whose grid holds every widget.
+
+        None in window-per-widget mode, where each widget has a window of
+        its own (window_of), and under SERVER residency.
+        """
+        # Absent from a server's hull, which builds nothing.
+        return getattr(self, "_window", None)
+
+    @property
+    def widgets(self) -> tuple:
+        """The widgets this application shows, in the order they were added.
+
+        Empty under SERVER residency, and without a widget another edge
+        runs: add_widget registers neither.
+        """
+        return tuple(self._widgets)
+
+    def window_of(self, widget):
+        """The top-level window that shows widget.
+
+        For a host that embeds it: its native handle, for
+        ``QWindow::fromWinId``, is ``int(window.winId())``.
+
+        Args:
+            widget: A widget added to this application.
+
+        Returns:
+            Its own window in window-per-widget mode, else the main
+            window; None if this application does not show widget, as
+            under SERVER residency or for a widget another edge runs.
+        """
+        for index, shown in enumerate(self._widgets):
+            if shown is widget:
+                if self._window is not None:
+                    return self._window
+                return self._windows[index]
+        return None
+
+    def build_controls(self) -> None:
+        """Have every widget build its controls now, not on its first frame.
+
+        For a host that saves the layout as a ``.ui`` file or embeds the
+        windows before any data arrives. Call on the GUI thread; a second
+        call builds nothing more. Does nothing under SERVER residency.
+        """
+        for widget in self._widgets:
+            widget.build_controls()
+
+    def _top_level_windows(self) -> list:
+        """The windows run() shows and end_run() closes."""
+        if self._window is not None:
+            return [self._window]
+        return list(self._windows)
+
+    def _end_desktop_run(self) -> None:
+        """Close every window and leave the event loop, from any thread.
+
+        Both are queued to the GUI thread, which owns the windows, and
+        run there by the event loop: an end_run() that comes before
+        exec() has started is run as soon as it does.
+        """
+        from PySide6.QtCore import QMetaObject, Qt
+
+        queued = Qt.ConnectionType.QueuedConnection
+        for window in self._top_level_windows():
+            QMetaObject.invokeMethod(window, "close", queued)
+        QMetaObject.invokeMethod(self._app, "quit", queued)
 
     def _enable_sleep_prevention(self):
         """Enable system sleep prevention based on the current platform."""
@@ -524,9 +665,10 @@ class MainApp:
     def run(self) -> int:
         """Start the application and enter the main event loop.
 
-        Shows the main window, starts all registered widgets, enables
-        sleep prevention if configured, and enters the Qt event loop.
-        Blocks until the application is closed.
+        Shows the main window, or each widget's window, starts all
+        registered widgets, enables sleep prevention if configured, and
+        enters the Qt event loop. Blocks until the application is closed
+        or end_run() is called.
 
         Returns:
             int: Application exit code. 0 indicates successful execution,
@@ -544,24 +686,40 @@ class MainApp:
                 pass  # non-interactive environment (e.g. piped stdin)
             return 0
 
-        # Put a pipeline failure in front of the user. Without this the
-        # only report is printed to stdout, which a windowed application
-        # may never show -- so the display freezes and nothing says why.
-        self._watch_pipelines()
+        # Registered and checked under the lock end_run() holds, so an
+        # end_run() on another thread either sees this run() or leaves
+        # the flag this reads (D-NODE-102).
+        with MainApp._end_lock:
+            MainApp._running.append(self)
+            early, MainApp._ended_early = MainApp._ended_early, False
+        try:
+            if early:
+                return 0
 
-        # Enable sleep prevention if configured
-        if self._prevent_sleep:
-            self._enable_sleep_prevention()
+            # Put a pipeline failure in front of the user. Without this
+            # the only report is printed to stdout, which a windowed
+            # application may never show -- so the display freezes and
+            # nothing says why.
+            self._watch_pipelines()
 
-        # Show the main window
-        self._window.show()
+            # Enable sleep prevention if configured
+            if self._prevent_sleep:
+                self._enable_sleep_prevention()
 
-        # Start all registered widgets
-        for widget in self._widgets:
-            widget.run()
+            # Show the main window, or every widget's own
+            for window in self._top_level_windows():
+                window.show()
 
-        # Enter the Qt event loop (blocks until application closes)
-        return self._app.exec()
+            # Start all registered widgets
+            for widget in self._widgets:
+                widget.run()
+
+            # Enter the Qt event loop (blocks until application closes)
+            return self._app.exec()
+        finally:
+            with MainApp._end_lock:
+                if self in MainApp._running:
+                    MainApp._running.remove(self)
 
     def _run_in_worker(self) -> int:
         """Wait in a Web Worker until the host calls end_run().
@@ -593,14 +751,17 @@ class MainApp:
                 stacklevel=3,
             )
             return 0
-        if MainApp._ended_early:
-            MainApp._ended_early = False
-            return 0
         future = loop.create_future()
-        MainApp._waiting.append(future)
+        with MainApp._end_lock:
+            early, MainApp._ended_early = MainApp._ended_early, False
+            if not early:
+                MainApp._waiting.append(future)
+        if early:
+            return 0
         try:
             run_sync(future)
         finally:
-            if future in MainApp._waiting:
-                MainApp._waiting.remove(future)
+            with MainApp._end_lock:
+                if future in MainApp._waiting:
+                    MainApp._waiting.remove(future)
         return 0

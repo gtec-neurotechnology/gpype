@@ -8,8 +8,8 @@ if __name__ == "__main__":
     p = gp.Pipeline()
 
     # Opens the device here, through the GDS service. The rate is 250 or
-    # 500 Hz, nothing else; the channel count is what the headset has
-    source = gp.GNautilus(sampling_rate=250, channel_count=8)
+    # 500 Hz, nothing else; the channels are those the headset has
+    source = gp.GNautilus(sampling_rate=250)
 
     # 1-30 Hz keeps the brain rhythms and drops the drift below and the
     # muscle activity above; two notches cover either mains standard

@@ -3,7 +3,6 @@ from __future__ import annotations
 from typing import Optional
 
 import numpy as np
-from pylsl import StreamInfo, StreamOutlet, cf_double64
 
 from ...common._private import channels
 from ...common._private.entitlement import MARK
@@ -11,16 +10,66 @@ from ...common.constants import Constants
 from ..core.i_node import INode
 from .base.sink import Sink
 
-#: Channel role to the XDF channel type a consumer expects. A consumer
+#: Non-signal role to the XDF channel type a consumer expects. A consumer
 #: that knows a column is a marker rather than a measured signal can plot
 #: and store it accordingly; without this every channel looks like EEG.
+#: A signal channel's XDF type is its own type, upper-cased, so a misc
+#: channel is "MISC". Every other channel is "AUX", which every
+#: LslReceiver keeps out of filtering. A quality channel too: XDF has no
+#: type for it, and a receiver from 4.1 reads "Quality" as a signal,
+#: while LslReceiver still reads it from another sender as quality
+#: (D-NODE-105, superseding D-NODE-98's sender half).
 _LSL_TYPES = {
-    Constants.ChannelRoles.SIGNAL: "EEG",
     Constants.ChannelRoles.TRIGGER: "Markers",
     Constants.ChannelRoles.AUXILIARY: "AUX",
-    Constants.ChannelRoles.QUALITY: "Misc",
-    Constants.ChannelRoles.INDEX: "Misc",
+    Constants.ChannelRoles.QUALITY: "AUX",
+    Constants.ChannelRoles.INDEX: "AUX",
+    Constants.ChannelRoles.TIMESTAMP: "AUX",
 }
+
+
+def _xdf_type(role: str, kind) -> str:
+    """Return the XDF type a channel is published with.
+
+    Args:
+        role: The channel's role.
+        kind: Its type, or None.
+
+    Returns:
+        The XDF type.
+    """
+    if role == Constants.ChannelRoles.SIGNAL:
+        return channels.resolved_type(kind).upper()
+    return _LSL_TYPES.get(role, "AUX")
+
+
+# pylsl's names, imported by _load where the node runs rather than when
+# this module is: a runtime rebuilds every node a document names and
+# need not have the lsl extra for a node it never runs (2026-10-13).
+StreamInfo = None
+StreamOutlet = None
+cf_double64 = None
+
+
+def _load() -> None:
+    """Import pylsl's names into this module once; a test's patch wins."""
+    global StreamInfo, StreamOutlet, cf_double64
+    if None not in (StreamInfo, StreamOutlet, cf_double64):
+        return
+    try:
+        import pylsl
+    except ImportError as exc:
+        raise ModuleNotFoundError(
+            "LSLSender needs pylsl, which the lsl extra provides: "
+            'pip install "gpype[lsl]"',
+            name="pylsl",
+        ) from exc
+    if StreamInfo is None:
+        StreamInfo = pylsl.StreamInfo
+    if StreamOutlet is None:
+        StreamOutlet = pylsl.StreamOutlet
+    if cf_double64 is None:
+        cf_double64 = pylsl.cf_double64
 
 
 class LSLSender(Sink):
@@ -29,12 +78,15 @@ class LSLSender(Sink):
     Streams multi-channel data to the Lab Streaming Layer network,
     configuring the LSL stream from its input port's context.
 
-    Where the input names its channels, or gives any of them a role
-    other than signal, each channel's type, label and physical unit are
-    written to the stream's channel description (desc/channels/channel,
-    the XDF convention). A channel that was never named gets no label;
-    a unit is empty rather than omitted where the channel's own unit is
-    not recorded.
+    Where the input names its channels, gives any of them a role other
+    than signal, or declares types, each channel's type, label and
+    physical unit are written to the stream's channel description
+    (desc/channels/channel, the XDF convention). A signal channel's type
+    is its own, upper-cased (``EEG`` without one, ``ECG``); a trigger is
+    ``Markers``, every other channel ``AUX``, a quality channel
+    included. A channel that was never named gets no label; a unit is
+    empty rather than omitted where the channel's own unit is not
+    recorded.
     """
 
     #: Default LSL stream name for g.Pype data streams
@@ -79,6 +131,16 @@ class LSLSender(Sink):
         self._lsl_outlet = None  # LSL data outlet
         self._frame_size = None  # Samples per processing frame
 
+    def start(self):
+        """Load pylsl on the caller's thread, then start.
+
+        setup() runs on the first data cycle, on the upstream node's
+        thread, and a first import of a native library there has
+        crashed this process before (websockets, SIGBUS).
+        """
+        _load()
+        super().start()
+
     def stop(self):
         """Stop the LSL sender and clean up resources.
 
@@ -119,6 +181,7 @@ class LSLSender(Sink):
         self._frame_size = context[Constants.Keys.FRAME_SIZE]
 
         # Create LSL stream info with EEG configuration
+        _load()
         self._lsl_info = StreamInfo(
             name=stream_name,
             channel_count=channel_count,
@@ -143,8 +206,9 @@ class LSLSender(Sink):
         # declares exactly those, so its description stays as it was.
         named = channels.has_labels(context)
         roles = channels.roles_of(context)
+        types = channels.types_of(context)
         signal = Constants.ChannelRoles.SIGNAL
-        if named or any(role != signal for role in roles):
+        if named or types is not None or any(role != signal for role in roles):
             desc = self._lsl_info.desc().append_child("channels")
             units = channels.units_of(context)
             labels = channels.labels_of(context) if named else None
@@ -152,7 +216,8 @@ class LSLSender(Sink):
                 entry = desc.append_child("channel")
                 if named:
                     entry.append_child_value("label", str(labels[index]))
-                entry.append_child_value("type", _LSL_TYPES.get(role, "Misc"))
+                kind = types[index] if types is not None else None
+                entry.append_child_value("type", _xdf_type(role, kind))
                 # The XDF convention: desc/channels/channel/unit, beside
                 # label and type. Empty rather than omitted where this
                 # channel's own unit is not recorded, so a reader sees a

@@ -36,7 +36,16 @@ def deployment_report() -> Dict[str, Any]:
           ``state``, one of ``licensed``, ``unlicensed`` or ``unknown``;
           ``detail``, the underlying verdict; ``permission``, one of
           ``full``, ``limited`` or ``abort``, what the licence gate (G1)
-          would grant; ``reason``, why, empty when ``full``.
+          would grant; ``reason``, why, empty when ``full``;
+          ``device_required``, whether a run here needs a g.tec device:
+          a frozen standalone application always does, and so does a
+          deployment whose licence cannot be determined. Without one, a
+          pipeline whose sources attest nothing is refused at
+          ``start()``, or, in a frozen standalone application, stopped a
+          few seconds in. An application can say "connect a device" or
+          "activate a licence" before it starts. A replay of a licensed
+          run needs none, and where a verdict is supplied from outside
+          (the runtime's container), that verdict decides instead.
 
         It does not say what a run would be granted. The device gate (G2)
         is decided at ``start()`` from the pipeline's own sources, and a
@@ -44,7 +53,7 @@ def deployment_report() -> Dict[str, Any]:
         sources attest nothing, a ``Generator`` say, still runs marked.
     """
     from .. import API_VERSION, __version__
-    from ._private import deployment, licence
+    from ._private import deployment, entitlement, licence
     from .launch_config import LaunchConfig
 
     state, detail = licence.query_licence()
@@ -60,6 +69,15 @@ def deployment_report() -> Dict[str, Any]:
     permission, reason = licence.evaluate(
         frozen=frozen, residency=residency, licence=(state, detail)
     )
+    # The two rules start() applies, on the same signals: a frozen
+    # standalone application needs a device (D-ENT-98), and so does a
+    # deployment whose licence cannot be determined (D-ENT-100).
+    unverified = licence.unverified(
+        frozen=frozen, residency=residency, licence=(state, detail)
+    )
+    needs_device = unverified is not None or entitlement.device_required(
+        frozen=frozen, residency=residency
+    )
     return {
         "gpype_version": __version__,
         "api_version": API_VERSION,
@@ -72,6 +90,7 @@ def deployment_report() -> Dict[str, Any]:
             "detail": detail,
             "permission": permission.name.lower(),
             "reason": reason,
+            "device_required": needs_device,
         },
     }
 

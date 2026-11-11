@@ -5,6 +5,7 @@ from scipy.signal import lfilter, lfilter_zi, sosfilt, sosfilt_zi, tf2sos
 
 from ....common._private import channels
 from ....common.constants import Constants
+from ...core._private.controllable import controllable
 from ...core.io_node import IONode
 
 #: Default input port identifier
@@ -35,6 +36,14 @@ class GenericFilter(IONode):
     to second-order sections for numerical stability. For FIR filters, uses
     direct form implementation to avoid unnecessary decomposition overhead.
     Maintains state for streaming data.
+
+    The control ``bypass`` passes the input through unfiltered while the
+    pipeline runs. The filter keeps filtering underneath, so re-engaging
+    it continues as if it had never been bypassed. What a bypass cannot
+    hide: switching makes the output jump once between the filtered and
+    the unfiltered signal, and shifts it by the filter's delay. Choosing
+    between two filters takes two controls, so for one frame both or
+    neither may be engaged.
     """
 
     class Configuration(IONode.Configuration):
@@ -47,8 +56,13 @@ class GenericFilter(IONode):
             B = "b"
             #: Denominator coefficients configuration key
             A = "a"
+            #: Whether the input passes unfiltered, until a control
+            #: changes it
+            BYPASS = "bypass"
 
-    def __init__(self, b: np.ndarray, a: np.ndarray, **kwargs):
+    def __init__(
+        self, b: np.ndarray, a: np.ndarray, bypass: bool = False, **kwargs
+    ):
         """Initialize the generic filter with transfer function coefficients.
 
         Args:
@@ -57,10 +71,14 @@ class GenericFilter(IONode):
                 so the pipeline can be written to a document.
             a: Denominator coefficients of the transfer function, the
                 same way.
+            bypass: Pass the input through unfiltered, until the control
+                ``bypass`` changes it. A change lasts across a restart,
+                as every control's does.
             **kwargs: Additional arguments passed to parent IONode class.
 
         Raises:
-            ValueError: If coefficients are empty or invalid.
+            ValueError: If coefficients are empty or invalid, or bypass
+                is not a bool.
         """
         # None reaches here from a document rather than from a caller:
         # serialize() writes a null for a parameter the author omitted,
@@ -81,12 +99,13 @@ class GenericFilter(IONode):
             raise ValueError(
                 "Filter coefficients 'b' and 'a' must not be empty."
             )
+        self._check_bypass(bypass)
 
         # Stored as lists of float, whatever they arrive as. The
         # configuration has to survive json.dumps(p.serialize()), and a
         # numpy array does not (D-NODE-46, D-CORE-105). setup() calls
         # np.asarray on them anyway.
-        super().__init__(b=_as_list(b), a=_as_list(a), **kwargs)
+        super().__init__(b=_as_list(b), a=_as_list(a), bypass=bypass, **kwargs)
 
         # Initialize filter state (will be set up in setup() method)
         self._sos = None  # For IIR filters (second-order sections)
@@ -94,6 +113,59 @@ class GenericFilter(IONode):
         self._a = None  # For FIR filters (denominator coefficients)
         self._z = None  # Filter state
         self._is_fir = None  # Flag to distinguish FIR/IIR
+
+        # The live state. The configuration is read-only and holds the
+        # value the filter was built with; set_control rebinds this name.
+        self._bypass = self.config[self.Configuration.Keys.BYPASS]
+
+    @staticmethod
+    def _check_bypass(value) -> None:
+        """Refuse anything but a bool.
+
+        Args:
+            value: The value given for ``bypass``.
+
+        Raises:
+            ValueError: If value is not a bool. ``bool("false")`` is
+                True, so a string is refused rather than converted.
+        """
+        if not isinstance(value, bool):
+            raise ValueError(
+                f"bypass must be True or False, got {value!r} "
+                f"({type(value).__name__})."
+            )
+
+    @controllable
+    def get_control(self) -> dict:
+        """Report whether the filter is bypassed.
+
+        Returns:
+            ``bypass`` as it stands.
+        """
+        return {"bypass": self._bypass}
+
+    @controllable
+    def set_control(self, arg: dict) -> dict:
+        """Bypass the filter, or engage it again, while the pipeline runs.
+
+        Takes effect on the next frame. Works before ``start()`` too,
+        and lasts across a restart; the configuration keeps the value
+        the filter was built with.
+
+        Args:
+            arg: The whole resulting state; the framework merges before
+                calling, so ``bypass`` is present.
+
+        Returns:
+            The state in force.
+
+        Raises:
+            ValueError: If ``bypass`` is not a bool.
+        """
+        value = arg["bypass"]
+        self._check_bypass(value)
+        self._bypass = value
+        return self.get_control()
 
     def setup(
         self, data: dict[str, np.ndarray], port_context_in: dict[str, dict]
@@ -181,7 +253,8 @@ class GenericFilter(IONode):
                 Input should be 2D array (samples x channels).
 
         Returns:
-            Dictionary with filtered data under key PORT_OUT.
+            Dictionary with filtered data under key PORT_OUT, or the
+            input unchanged while bypassed.
 
         Raises:
             ValueError: If input data is not 2D array.
@@ -201,7 +274,8 @@ class GenericFilter(IONode):
                 self._z = self._z * operated[0, :]
             self._primed = True
 
-        # Apply filter with state preservation
+        # Apply filter with state preservation. It runs while bypassed
+        # too, so its state is current when it is engaged again.
         if self._is_fir:
             if self._z is None:
                 # Pure gain: nothing to carry between frames.
@@ -224,4 +298,6 @@ class GenericFilter(IONode):
                 zi=self._z,
             )
 
+        if self._bypass:
+            return {PORT_OUT: data_in}
         return {PORT_OUT: self._split.merge(data_in, data_out)}

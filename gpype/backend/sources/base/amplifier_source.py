@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+import warnings
+from collections.abc import Mapping
 from typing import Any, Optional
 
 import ioiocore as ioc
@@ -11,7 +13,7 @@ from ....common.constants import Constants
 from ...core._private import assembly
 from ...core._private.timeline import MasterPriority
 from ...core.o_port import OPort
-from . import raw
+from . import favourite, raw
 from .source import Source
 
 #: Default output port identifier
@@ -78,6 +80,271 @@ def as_whole_number(value, name: str):
             f"cannot be configured."
         )
     return as_int
+
+
+def channel_selection_of(channel_selection, channel_count) -> Optional[list]:
+    """The channels an amplifier acquires, however they were asked for.
+
+    ``channel_selection`` names them: 0-based, ascending, no repeats,
+    because an amplifier streams its channels in its own order and
+    cannot reorder them. ``channel_count`` is deprecated (D-NODE-88): it
+    asked for the first N, and still does, with a DeprecationWarning.
+
+    A document records both, the selection and its count, so the two
+    arrive together on every restore and must agree.
+
+    Args:
+        channel_selection: As given, or None.
+        channel_count: As given, already a whole number, or None.
+
+    Returns:
+        The selection as a list of ints, or None where neither was
+        given and the amplifier's own default applies.
+
+    Raises:
+        ValueError: If the selection is empty, unordered, repeats a
+            channel or names a negative one, if the count is below 1,
+            or if both are given and disagree.
+    """
+    if channel_selection is not None:
+        selection = channels.as_selection(
+            channel_selection, "channel_selection"
+        )
+        if not selection:
+            raise ValueError("channel_selection must not be empty.")
+        if selection[0] < 0 or selection != sorted(set(selection)):
+            raise ValueError(
+                f"channel_selection must hold 0-based channel numbers in "
+                f"ascending order, each once, got {selection}: the "
+                f"amplifier streams its channels in its own order."
+            )
+        if channel_count is not None and channel_count != len(selection):
+            raise ValueError(
+                f"channel_count is {channel_count} but channel_selection "
+                f"names {len(selection)} channels. channel_count is "
+                f"deprecated: give channel_selection alone."
+            )
+        return selection
+    if channel_count is None:
+        return None
+    if channel_count < 1:
+        raise ValueError(
+            f"channel_count must be at least 1, got {channel_count}."
+        )
+    warnings.warn(
+        f"channel_count is deprecated; use "
+        f"channel_selection=range({channel_count}).",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    return list(range(channel_count))
+
+
+#: The roles ``channel_types`` may give a measured channel instead of a
+#: type. ``index``, ``quality`` and ``timestamp`` belong to the channels
+#: an amplifier appends itself and to the timeline, and ``signal`` is
+#: what a type implies.
+CHANNEL_TYPE_ROLES = (
+    Constants.ChannelRoles.TRIGGER,
+    Constants.ChannelRoles.AUXILIARY,
+)
+
+
+def channel_types_of(channel_types) -> Optional[dict]:
+    """``channel_types`` as an amplifier's configuration stores it.
+
+    Keyed by a type from ``Constants.ChannelTypes``, which makes a
+    channel a signal channel of that type, or by ``trigger`` or
+    ``auxiliary``, which give it that role. Each value names device
+    channels as ``channel_selection`` does, 0-based, so editing the
+    selection cannot move a type onto another electrode. A document
+    stores lists, so each value becomes a sorted list of ints; a range,
+    a tuple or a numpy array is accepted.
+
+    Checked here, before any device is opened: what needs the selection
+    is checked by :func:`measured_channels`.
+
+    Args:
+        channel_types: As given, or None.
+
+    Returns:
+        ``{key: sorted channel numbers}``, or None where nothing is
+        named.
+
+    Raises:
+        ValueError: If it is not a mapping, a key is not a type,
+            ``trigger`` or ``auxiliary``, a value is not a sequence of
+            channel numbers, a number is negative, or a number is
+            listed twice.
+    """
+    if channel_types is None:
+        return None
+    if not isinstance(channel_types, Mapping):
+        raise ValueError(
+            f"channel_types must map a type, 'trigger' or 'auxiliary' to "
+            f"channel numbers, e.g. {{'ecg': [28]}}, got {channel_types!r}."
+        )
+    roles = Constants.ChannelRoles
+    allowed = sorted(channels.VALID_TYPES) + list(CHANNEL_TYPE_ROLES)
+    stored: dict = {}
+    named: dict = {}
+    for key, value in channel_types.items():
+        if key in (roles.INDEX, roles.QUALITY, roles.TIMESTAMP):
+            raise ValueError(
+                f"channel_types cannot name {key!r}: a measured channel is "
+                f"a signal, a trigger or auxiliary, and the amplifier "
+                f"marks the channels it appends itself."
+            )
+        if key not in allowed:
+            raise ValueError(
+                f"channel_types has an unknown key {key!r}. Valid keys "
+                f"are {allowed}."
+            )
+        numbers = channels.as_selection(value, f"channel_types[{key!r}]")
+        for number in numbers:
+            if number < 0:
+                raise ValueError(
+                    f"channel_types[{key!r}] names channel {number}; "
+                    f"channels are numbered from 0, as in "
+                    f"channel_selection."
+                )
+            if number in named:
+                where = (
+                    f"under {key!r}"
+                    if named[number] == key
+                    else f"under {named[number]!r} and {key!r}"
+                )
+                raise ValueError(
+                    f"channel_types names channel {number} twice, {where}."
+                )
+            named[number] = key
+        if numbers:
+            stored[key] = sorted(numbers)
+    return stored or None
+
+
+def measured_channels(
+    channel_types: Optional[dict],
+    selection: list,
+    counter: Optional[int] = None,
+) -> tuple:
+    """Roles and types of an amplifier's measured channels, in port order.
+
+    A channel ``channel_types`` does not name is a signal channel with
+    no type, which counts as EEG. A type makes it a signal channel of
+    that type; ``trigger`` and ``auxiliary`` give it that role and no
+    type. The counter, where the device writes one over a measured
+    channel, is auxiliary.
+
+    Args:
+        channel_types: As :func:`channel_types_of` returns it, or None.
+        selection: The device channels acquired, in port order.
+        counter: The device channel the counter replaces, where the
+            counter is on and that channel is acquired; else None.
+
+    Returns:
+        ``(roles, types)``, one entry per channel of *selection*.
+
+    Raises:
+        ValueError: If a channel named is not in the selection, or is
+            the counter's.
+    """
+    roles_c = Constants.ChannelRoles
+    position = {channel: i for i, channel in enumerate(selection)}
+    roles = [roles_c.SIGNAL] * len(selection)
+    types: list = [None] * len(selection)
+    if counter is not None and counter in position:
+        roles[position[counter]] = roles_c.AUXILIARY
+    for key, numbers in (channel_types or {}).items():
+        if counter is not None and counter in numbers:
+            raise ValueError(
+                f"channel_types[{key!r}] names channel {counter}, which "
+                f"carries the counter while enable_counter is on; the "
+                f"amplifier marks it auxiliary itself."
+            )
+        outside = [n for n in numbers if n not in position]
+        if outside:
+            raise ValueError(
+                f"channel_types[{key!r}] names channel(s) {outside}, "
+                f"which channel_selection {list(selection)} does not "
+                f"acquire."
+            )
+        for number in numbers:
+            if key in CHANNEL_TYPE_ROLES:
+                roles[position[number]] = key
+            else:
+                types[position[number]] = key
+    return roles, types
+
+
+def check_channel_types(
+    channel_types: Optional[dict],
+    selection: Optional[list],
+    counter: Optional[int] = None,
+    device=None,
+) -> None:
+    """Refuse ``channel_types`` the acquired channels cannot carry.
+
+    Where the selection is known: the one the driver read back, or the
+    one a document recorded. Where it is not -- a server or a replay,
+    and an author who left it to the device -- the process that opens
+    the device checks it, and the types reach this one in the context.
+
+    An open handle is closed before the refusal, as
+    :func:`driver_selection` closes it: left open, it would claim the
+    device until the interpreter exits.
+
+    Args:
+        channel_types: As :func:`channel_types_of` returns it, or None.
+        selection: The device channels acquired, or None.
+        counter: As :func:`measured_channels` takes it.
+        device: The open driver handle, or None.
+
+    Raises:
+        ValueError: As :func:`measured_channels` raises it.
+    """
+    if channel_types is None or selection is None:
+        return
+    try:
+        measured_channels(channel_types, selection, counter)
+    except ValueError:
+        if device is not None:
+            try:
+                device.close()
+            except Exception:
+                pass
+        raise
+
+
+def driver_selection(device) -> list:
+    """The channels a GDS driver opened, read back from its handle.
+
+    gtec_gds 1.7.x takes ``channel_selection`` into ``**kwargs`` without
+    a word and opens its own default -- 64 channels on a 16-channel
+    g.Nautilus -- and has no ``channel_selection`` to read back. So the
+    handle is closed, not left claiming the device, and the version
+    g.Pype needs is named.
+
+    Args:
+        device: The open gtec_gds handle.
+
+    Returns:
+        The acquired channels, 0-based.
+
+    Raises:
+        RuntimeError: If the driver reports no selection.
+    """
+    selection = getattr(device, "channel_selection", None)
+    if selection is None:
+        try:
+            device.close()
+        except Exception:
+            pass
+        raise RuntimeError(
+            "The installed gtec_gds does not report channel_selection; "
+            "g.Pype needs gtec_gds 1.8.0 or later."
+        )
+    return list(selection)
 
 
 def opens_no_device(edge_id: Optional[str] = None) -> bool:
@@ -169,8 +436,9 @@ class AmplifierSource(Source):
     samples never arrived.
 
     The GDS amplifiers have no equivalent. Their counter *replaces* a
-    measured channel rather than adding one (channel 1 on g.HIamp,
-    channel 16 on g.USBamp, and there only when all 16 are acquired), it
+    measured channel rather than adding one (the first channel acquired
+    on g.HIamp, channel 16 on g.USBamp, and there only when channel 16
+    is acquired), it
     is appended only on g.Nautilus, and it overruns at 1,000,000 rather
     than at ``channels.INDEX_MODULUS``. So an index for them could only
     be synthesised by counting arrivals here -- which is exactly
@@ -194,6 +462,19 @@ class AmplifierSource(Source):
             SAMPLING_RATE = Constants.Keys.SAMPLING_RATE
             #: Whether OSCAR artifact removal runs on this stream
             ENABLE_OSCAR = "enable_oscar"
+
+        class OptionalKeys(Source.Configuration.OptionalKeys):
+            """Configuration keys that may legitimately be absent."""
+
+            #: The channels acquired, 0-based and ascending. None where
+            #: the author left them to the device and this process opens
+            #: none -- a server, a replay.
+            CHANNEL_SELECTION = "channel_selection"
+            #: What a measured channel is where it is not EEG: a type
+            #: from Constants.ChannelTypes, or 'trigger' or 'auxiliary',
+            #: each to sorted device channel numbers (channel_types_of).
+            #: None where every measured channel is EEG.
+            CHANNEL_TYPES = Constants.Keys.CHANNEL_TYPES
 
         def __init__(self, sampling_rate: float, **kwargs):
             """Initialize configuration with sampling rate validation.
@@ -227,6 +508,36 @@ class AmplifierSource(Source):
     _stream_watch_stop: Any = None
     #: The stream error already reported, so teardown does not repeat it.
     _reported_stream_error: Any = None
+
+    #: Which favourite this node keeps: its class's name, fixed here so
+    #: that an alias subclass shares it (see ``base/favourite.py``). None
+    #: for a source with no unit to choose.
+    FAVOURITE_KIND: Optional[str] = None
+
+    def _choose_serial(self, available) -> Optional[str]:
+        """The unit to open when no serial was given (D-NODE-77).
+
+        Args:
+            available: Serials of the units of this kind free to open.
+
+        Returns:
+            The favourite where it is available, else the only unit,
+            else None where nothing is available.
+
+        Raises:
+            AmbiguousAmplifierError: Several are available and the
+                favourite is not among them.
+        """
+        return favourite.choose(self.FAVOURITE_KIND, available)
+
+    def _remember_serial(self, serial: Optional[str]) -> None:
+        """Make the unit that opened this kind's favourite. Never raises.
+
+        Args:
+            serial: The serial the open handle reports.
+        """
+        if self.FAVOURITE_KIND:
+            favourite.remember(self.FAVOURITE_KIND, serial)
 
     def attach_timeline(self, timeline) -> None:
         """Bind this source to the pipeline's timeline.
@@ -645,6 +956,84 @@ class AmplifierSource(Source):
             nothing at all.
         """
         return None
+
+    def _counter_channel(self) -> Optional[int]:
+        """The device channel a counter replaces, where one is acquired.
+
+        Default: none. g.USBamp and g.HIamp write their counter over a
+        measured channel and override this; that channel is auxiliary,
+        and ``channel_types`` may not name it.
+
+        Returns:
+            The device channel number, or None.
+        """
+        return None
+
+    def _measured_units(self, count: int, unit: str) -> list:
+        """One *unit* per measured channel, None for the counter's.
+
+        A counter is a sample number, not a scaled measurement, so it
+        has no physical unit.
+
+        Args:
+            count: Measured channels on the port.
+            unit: The unit the device scales its channels to.
+
+        Returns:
+            One entry per measured channel.
+        """
+        units: list = [unit] * count
+        counter = self._counter_channel()
+        opt = AmplifierSource.Configuration.OptionalKeys
+        selection = self.config.get(opt.CHANNEL_SELECTION)
+        if counter is not None and selection and len(selection) == count:
+            units[list(selection).index(counter)] = None
+        return units
+
+    def channel_description(
+        self,
+        count: int,
+        appended: list,
+        labels: Optional[list] = None,
+        system: Optional[str] = None,
+    ) -> dict:
+        """Describe the measured channels and the ones appended after them.
+
+        Every amplifier's measured channels get their roles and types
+        here (:func:`measured_channels`), from ``channel_types`` and the
+        selection in its configuration. Where no selection is recorded,
+        or it does not match *count*, they are untyped signal channels:
+        that is a server or a replay whose author left the selection to
+        the device, and neither runs this node.
+
+        Args:
+            count: Measured channels on the port.
+            appended: Roles of the channels after them, in order.
+            labels: One label per channel, measured and appended, or
+                None to leave them unnamed.
+            system: Electrode system the labels come from, if any.
+
+        Returns:
+            Context fragment, as ``channels.describe`` builds it. It
+            declares types only where a measured channel has one.
+        """
+        opt = AmplifierSource.Configuration.OptionalKeys
+        selection = self.config.get(opt.CHANNEL_SELECTION)
+        if selection is None or len(selection) != count:
+            roles = [Constants.ChannelRoles.SIGNAL] * count
+            types: list = [None] * count
+        else:
+            roles, types = measured_channels(
+                self.config.get(opt.CHANNEL_TYPES),
+                list(selection),
+                self._counter_channel(),
+            )
+        appended = list(appended)
+        if any(types):
+            types = types + [None] * len(appended)
+        else:
+            types = None
+        return channels.describe(roles + appended, labels, system, types)
 
     def master_candidacy(self):
         """Claim as a device.

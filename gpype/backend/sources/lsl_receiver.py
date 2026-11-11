@@ -4,7 +4,6 @@ import threading
 from typing import Optional
 
 import numpy as np
-from pylsl import StreamInlet, resolve_byprop
 
 from ...common._private import channels
 from ...common.constants import Constants
@@ -15,14 +14,31 @@ from .base.source import Source
 #: Default output port identifier
 PORT_OUT = Constants.Defaults.PORT_OUT
 
-#: XDF channel type to the role it corresponds to. The inverse of what
-#: LSLSender writes, so a g.Pype stream read back keeps its roles.
-_ROLE_OF_TYPE = {
-    "EEG": Constants.ChannelRoles.SIGNAL,
-    "Markers": Constants.ChannelRoles.TRIGGER,
-    "AUX": Constants.ChannelRoles.AUXILIARY,
-    "Misc": Constants.ChannelRoles.AUXILIARY,
-}
+# pylsl's names, imported by _load where the node runs rather than when
+# this module is: a runtime rebuilds every node a document names -- this
+# one included, as a receiving link -- and need not have the lsl extra
+# for a node it never runs. gpype-host's image has not (2026-10-13).
+StreamInlet = None
+resolve_byprop = None
+
+
+def _load() -> None:
+    """Import pylsl's names into this module once; a test's patch wins."""
+    global StreamInlet, resolve_byprop
+    if StreamInlet is not None and resolve_byprop is not None:
+        return
+    try:
+        import pylsl
+    except ImportError as exc:
+        raise ModuleNotFoundError(
+            "LslReceiver needs pylsl, which the lsl extra provides: "
+            'pip install "gpype[lsl]"',
+            name="pylsl",
+        ) from exc
+    if StreamInlet is None:
+        StreamInlet = pylsl.StreamInlet
+    if resolve_byprop is None:
+        resolve_byprop = pylsl.resolve_byprop
 
 
 class LslReceiver(Source):
@@ -34,6 +50,11 @@ class LslReceiver(Source):
     description, so a g.Pype stream read back keeps what it was
     published with. Types and units are kept even where the channels
     are not all named; the names only where every channel has one.
+
+    A channel's XDF type, in any case, gives its role: ``Markers`` and
+    ``TRIGGER`` a trigger, ``AUX`` auxiliary, ``Quality`` quality. Any
+    other type is a signal channel of that type, lower-cased, so an
+    ``EMG`` channel is ``emg`` and left out of what acts on EEG.
 
     What arrives this way is somebody else's data: LSL carries no
     per-sample authentication, so a stream says what it is and cannot
@@ -131,6 +152,7 @@ class LslReceiver(Source):
         self._labels: Optional[list] = None
         self._roles: Optional[list] = None
         self._units: Optional[list] = None
+        self._types: Optional[list] = None
 
         kwargs.setdefault("frame_size", 1)
         kwargs.setdefault("output_ports", [OPort.Configuration()])
@@ -157,6 +179,7 @@ class LslReceiver(Source):
         Raises:
             RuntimeError: If no matching stream appears in time.
         """
+        _load()
         prop, value = ("name", name) if name else ("type", type_)
         found = resolve_byprop(prop, value, 1, cls.RESOLVE_TIMEOUT_S)
         if not found:
@@ -168,48 +191,53 @@ class LslReceiver(Source):
 
     @staticmethod
     def _describe(info) -> tuple:
-        """Read channel names, roles and units out of a stream description.
+        """Read channel names, roles, units and types out of a description.
 
         Args:
             info: The resolved StreamInfo.
 
         Returns:
-            A tuple of (labels, roles, units); every element is None
-            when the publisher did not describe its channels, and labels
-            alone is None when it described them without naming them all.
+            A tuple of (labels, roles, units, types); every element is
+            None when the publisher did not describe its channels, and
+            labels alone is None when it described them without naming
+            them all. A type is None on a non-signal channel.
         """
         labels: list = []
         roles: list = []
         units: list = []
+        types: list = []
         try:
             channel = info.desc().child("channels").child("channel")
             while not channel.empty():
                 label = channel.child_value("label")
-                kind = channel.child_value("type")
+                # A role or a signal type, as a C client's context is
+                # read (D-NODE-98).
+                role, kind = channels.from_xdf_type(
+                    channel.child_value("type")
+                )
                 # The XDF convention: desc/channels/channel/unit, beside
                 # label and type. LSLSender writes "" for a channel with
                 # no unit of its own, read back as None.
                 unit = channel.child_value("unit")
                 labels.append(label or "")
-                roles.append(
-                    _ROLE_OF_TYPE.get(kind, Constants.ChannelRoles.SIGNAL)
-                )
+                roles.append(role)
+                types.append(kind)
                 units.append(unit or None)
                 channel = channel.next_sibling()
         except Exception:
             # A publisher is not obliged to describe its channels, and a
             # missing description must not stop the stream being read.
-            return None, None, None
+            return None, None, None, None
 
         # A description of some other number of channels describes
         # nothing here, and would fail later as a length mismatch.
         if not roles or len(roles) != int(info.channel_count()):
-            return None, None, None
+            return None, None, None, None
         # Roles and units stand without names: LSLSender describes a
         # stream with a trigger channel whether or not it is named.
         if not all(labels):
             labels = None
-        return labels, roles, units
+        return labels, roles, units, types
 
     def setup(
         self, data: dict[str, np.ndarray], port_context_in: dict[str, dict]
@@ -240,7 +268,7 @@ class LslReceiver(Source):
 
         if self._roles:
             port_context_out[PORT_OUT].update(
-                channels.describe(self._roles, self._labels, None)
+                channels.describe(self._roles, self._labels, None, self._types)
             )
             if self._units is not None:
                 port_context_out[PORT_OUT][Constants.Keys.CHANNEL_UNITS] = (
@@ -262,9 +290,10 @@ class LslReceiver(Source):
             info = self._resolve(self._stream_name, self._stream_type)
             # A resolved StreamInfo carries only the header; the channel
             # description arrives with the inlet.
+            _load()
             self._inlet = StreamInlet(info, max_buflen=1)
-            self._labels, self._roles, self._units = self._describe(
-                self._inlet.info()
+            (self._labels, self._roles, self._units, self._types) = (
+                self._describe(self._inlet.info())
             )
         Source.start(self)
         if self._running:

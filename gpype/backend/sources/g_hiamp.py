@@ -8,10 +8,15 @@ import numpy as np
 
 from ...common._private import channels, driver_usage
 from ...common.constants import Constants
+from .base import favourite
 from .base.amplifier_source import (
     AmplifierSource,
     apply_channel_units,
     as_whole_number,
+    channel_selection_of,
+    channel_types_of,
+    check_channel_types,
+    driver_selection,
     opens_no_device,
     unopened_shape,
 )
@@ -23,10 +28,21 @@ PORT_IN = Constants.Defaults.PORT_IN
 
 
 class GHIamp(AmplifierSource):
-    """g.HIamp EEG amplifier for real-time data acquisition.
+    """g.HIamp biosignal amplifier over USB, through the g.tec Device Service.
 
-    Interface to g.tec's g.HIamp wired EEG amplifier system.
+    Acquires as many channels as the amplifier has, up to 256, at rates
+    from 256 Hz to 38.4 kHz. Beside them it can add a digital input that
+    carries the 16 trigger lines in one channel; its sample counter takes
+    the place of the first channel acquired rather than adding one. Like
+    every amplifier node it stamps each block with the time it reached
+    this computer, attests the device as genuine g.tec hardware, and
+    offers OSCAR artifact removal (``enable_oscar``), a choice of
+    channels (``channel_selection``) and channel types for electrodes
+    that measure something other than EEG (``channel_types``).
     """
+
+    #: See AmplifierSource.FAVOURITE_KIND.
+    FAVOURITE_KIND = "GHIamp"
 
     # One channel appended after the device's own, carrying the
     # instant each block was first seen on this host.
@@ -61,42 +77,59 @@ class GHIamp(AmplifierSource):
 
             #: The serial of the unit that opened, wherever one did. A
             #: process that opens no device -- a server, or a replay --
-            #: keeps None, which means what it meant to the author:
-            #: whichever amplifier answers first.
+            #: keeps None, which means what it meant to the author: the
+            #: unit opened last time, or the only one.
             SERIAL = "serial"
 
     def __init__(
         self,
         serial: str = None,
         sampling_rate: float = None,
-        channel_count: int = None,
+        channel_selection: Optional[list] = None,
         frame_size: int = None,
         enable_di: bool = None,
         enable_counter: bool = None,
         enable_oscar: bool = False,
         edge_id: Optional[str] = None,
+        channel_types: Optional[dict] = None,
+        channel_count: int = None,
         **kwargs,
     ):
         """Initialize g.HIamp amplifier interface.
 
         Args:
-            serial: Device serial number. Uses first available if None.
+            serial: Device serial number. If None, the unit opened last
+                time where it is free, else the only free one;
+                several are refused as ambiguous.
             sampling_rate: Sampling frequency in Hz.
-            channel_count: Number of EEG channels to acquire.
+            channel_selection: EEG channels to acquire, 0-based and
+                ascending. Defaults to every channel the device has.
+                The device may refuse a selection that is not
+                contiguous, or too many channels, at some rates.
             frame_size: Samples per data frame (NumberOfScans).
             enable_di: Enable digital trigger input channel.
-            enable_counter: Enable counter channel (increments each block).
+            enable_counter: Enable the sample counter, which replaces
+                the first channel acquired rather than adding one. That
+                channel is then marked auxiliary.
             enable_oscar: Run OSCAR artifact removal on this stream.
             edge_id: Which edge runs this node, matched against the
                 edge process's --edge-id. None, the default, is every
                 edge; ignored when the pipeline is not distributed.
+            channel_types: What acquired channels measure where it is
+                not EEG, keyed by a type from Constants.ChannelTypes or
+                by 'trigger' or 'auxiliary', e.g. ``{"ecg": [28],
+                "emg": [29, 30]}``. Channel numbers as in
+                channel_selection. Channels not named are EEG.
+            channel_count: Deprecated; the first N channels, i.e.
+                ``channel_selection=range(N)``.
             **kwargs: Additional parameters for AmplifierSource.
 
         Raises:
-            NotImplementedError: If not running on Windows.
             RuntimeError: If GDS library unavailable or device init fails.
-            ValueError: If the sampling rate, frame size or channel
-                count is not a whole number.
+            ValueError: If the sampling rate or frame size is not a
+                whole number, if the channel selection is not valid, or
+                if channel_types has an unknown key, names a channel
+                twice, one not acquired, or the counter's.
         """
         # No platform guard, deliberately. The refusal that stood here
         # said the driver was Windows-only, and it had outlived the
@@ -128,6 +161,10 @@ class GHIamp(AmplifierSource):
         sampling_rate = as_whole_number(sampling_rate, "sampling_rate")
         frame_size = as_whole_number(frame_size, "frame_size")
         channel_count = as_whole_number(channel_count, "channel_count")
+        selection = channel_selection_of(channel_selection, channel_count)
+        # Before the device is opened; what needs the acquired channels
+        # is checked once they are known, below.
+        channel_types = channel_types_of(channel_types)
 
         if opens_no_device(edge_id):
             # **This process does not open the amplifier**: a server,
@@ -135,6 +172,7 @@ class GHIamp(AmplifierSource):
             # comes from the arguments (unopened_shape), an unset flag
             # takes the value the driver gives None, and the serial stays
             # as given.
+            channel_count = None if selection is None else len(selection)
             sampling_rate, channel_count, frame_size = unopened_shape(
                 self, sampling_rate, channel_count, frame_size
             )
@@ -157,10 +195,18 @@ class GHIamp(AmplifierSource):
                     "GDS library is not installed."
                 ) from e
 
+            # No serial given: the favourite where it is free, else the one
+            # free g.HIamp, else refused (D-NODE-77). None listed leaves the
+            # choice, and the report of absence, to the driver.
+            if serial is None:
+                serial = self._choose_serial(
+                    favourite.gds_available("DEVICE_TYPE_GHIAMP")
+                )
+
             open_kwargs = dict(
                 serial=serial,
                 sampling_rate=sampling_rate,
-                channel_count=channel_count,
+                channel_selection=selection,
                 frame_size=frame_size,
                 enable_di=enable_di,
                 enable_counter=enable_counter,
@@ -169,19 +215,33 @@ class GHIamp(AmplifierSource):
 
             # Update parameters with actual device configuration
             serial = self._device.serial_number
+            self._remember_serial(serial)
             # Pinned to the unit that actually opened, so a bench with
             # two amplifiers of this model reopens the same one after a
-            # stop(). See AmplifierSource._reopen_device.
+            # stop(). See AmplifierSource._reopen_device. The channels
+            # are pinned too, read back because the driver resolves
+            # None to every channel the device has: the port is as
+            # wide as the first open.
+            selection = driver_selection(self._device)
             open_kwargs["serial"] = serial
+            open_kwargs["channel_selection"] = selection
             self._device_factory = functools.partial(gds.GHIamp, **open_kwargs)
-            channel_count = self._device.channel_count
+            channel_count = len(selection)
             frame_size = self._device.frame_size
             enable_di = self._device.enable_di
             enable_counter = self._device.enable_counter
 
         # channel_count stays the acquired count; setup() appends the
-        # digital input on the port. enable_counter replaces channel 1
-        # with counter data rather than adding one.
+        # digital input on the port. enable_counter replaces the first
+        # channel acquired with counter data rather than adding one (see
+        # _counter_of); setup() marks it auxiliary, and channel_types may
+        # not name it.
+        check_channel_types(
+            channel_types,
+            selection,
+            self._counter_of(selection, enable_counter),
+            self._device,
+        )
 
         # Set up data callback for real-time streaming
         if self._device is not None:
@@ -191,7 +251,7 @@ class GHIamp(AmplifierSource):
         #
         # The serial is the one the device reported, not the one that was
         # asked for, and it is stored: a configuration restored without it
-        # opens whichever amplifier happens to be first, which is a
+        # opens the favourite or the only free unit, which can be a
         # different device from the one the session was recorded with.
         # That substitution leaves no trace in the data, and attestation
         # binds a signature to the serial the handle reports, so the
@@ -201,24 +261,53 @@ class GHIamp(AmplifierSource):
             serial=serial,
             sampling_rate=sampling_rate,
             channel_count=channel_count,
+            channel_selection=selection,
             frame_size=frame_size,
             enable_di=enable_di,
             enable_counter=enable_counter,
             edge_id=edge_id,
+            channel_types=channel_types,
             **kwargs,
+        )
+
+    @staticmethod
+    def _counter_of(selection, enable_counter) -> Optional[int]:
+        """The channel the counter replaces: the first one acquired.
+
+        The GDS header (``GDSClientAPI_gHIamp.h``, ``CounterEnabled``):
+        "a sample counter is applied to the very first channel that is
+        selected for acquisition. The actually applied signal on that
+        channel is disregarded then." gtec_gds's ``IndexAfter`` places
+        it in the first column for any selection.
+
+        Args:
+            selection: The device channels acquired, or None.
+            enable_counter: Whether the counter is on.
+
+        Returns:
+            The first channel acquired where the counter is on, else
+            None.
+        """
+        if enable_counter and selection:
+            return selection[0]
+        return None
+
+    def _counter_channel(self) -> Optional[int]:
+        """See AmplifierSource._counter_channel."""
+        return self._counter_of(
+            self.config.get(self.Configuration.OptionalKeys.CHANNEL_SELECTION),
+            self.config.get(self.Configuration.Keys.ENABLE_COUNTER),
         )
 
     def channel_units(self) -> Optional[list]:
         """One 'uV' per EEG channel (vendor/gds-headers's
         ``GDSClientAPI_gHIamp.h``: ``GDS_GHIAMP_SCALING.Offset`` is in
-        uV), None for the digital input when enabled, and None for the
-        arrival stamp. A channel enabling ``enable_counter`` overwrites
-        a measured channel at a position this node does not track (see
-        ``setup``'s docstring), so it is still declared 'uV'."""
+        uV), None for the counter where it is on, None for the digital
+        input when enabled, and None for the arrival stamp."""
         n_eeg = self.scalar(self.config[self.Configuration.Keys.CHANNEL_COUNT])
         trigger = int(bool(self.config[self.Configuration.Keys.ENABLE_DI]))
         return (
-            ["uV"] * n_eeg
+            self._measured_units(n_eeg, "uV")
             + [None] * trigger
             + [None] * self.NUM_TIMELINE_CHANNELS
         )
@@ -238,9 +327,12 @@ class GHIamp(AmplifierSource):
         the digital input is added here, on the port, and the arrival
         stamp after it.
 
-        Enabling the counter replaces one of the measured channels rather
-        than appending one, and which one is not exposed here, so it
-        stays in the measured block exactly as it has always been.
+        Enabling the counter replaces the first measured channel rather
+        than appending one, so it stays inside the measured block, and
+        that column is auxiliary.
+
+        The measured channels take their roles and types from
+        ``channel_types`` (``AmplifierSource.channel_description``).
 
         Args:
             data: Input data arrays (empty for source nodes).
@@ -252,18 +344,17 @@ class GHIamp(AmplifierSource):
         port_context_out = super().setup(data, port_context_in)
         trigger = int(bool(self.config[self.Configuration.Keys.ENABLE_DI]))
         stamped = self.NUM_TIMELINE_CHANNELS
+        appended = [Constants.ChannelRoles.TRIGGER] * trigger
+        appended += [Constants.ChannelRoles.TIMESTAMP] * stamped
         units = self.channel_units()
         for context in port_context_out.values():
             n_eeg = channels.channel_count(context)
-            roles = [Constants.ChannelRoles.SIGNAL] * n_eeg
-            roles += [Constants.ChannelRoles.TRIGGER] * trigger
-            roles += [Constants.ChannelRoles.TIMESTAMP] * stamped
             context[Constants.Keys.CHANNEL_COUNT] = n_eeg + trigger + stamped
             # Roles only. Naming the stamp would mean naming the
             # measured channels too, and an amplifier that reports no
             # montage has no names to give them; the stamp is found by
             # role, never by position or name.
-            context.update(channels.describe(roles))
+            context.update(self.channel_description(n_eeg, appended))
             apply_channel_units(context, units)
         return port_context_out
 

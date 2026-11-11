@@ -1,5 +1,211 @@
 # Changelog
 
+## [4.2.0] - 2026-11-11
+
+- Amplifiers acquire the channels you select: `channel_selection`
+  replaces `channel_count`.
+- The Unicorn Hybrid Black no longer needs a licence.
+- Many training episodes run in your browser, with g.Pype Web.
+
+Plus many smaller improvements and bug fixes.
+
+### Added
+
+- **`TriggerScope(colors=..., labels=...)` takes a curve colour and a
+  legend text per plot**, so an average can take its markers' colour
+  and a name such as "Target (T)"; left out, the colours are spread
+  around the hue circle and the legend shows the expressions, as
+  before.
+- **`load_from` replays at `replay_speed` (`--replay-speed`) -- 1 the
+  recorded pace, 0 as fast as the pipeline takes the frames, 4 four
+  times as fast -- with every event on the same sample at every speed,
+  and `Pipeline.wait_until_replayed()` returns once the replay has left
+  the pipeline.**
+- **An event can be placed on the instant it was observed rather than
+  when it arrived**: `trigger(value, observed_at=...)` and
+  `Marker.emit(value, observed_at=...)` take an instant read with
+  `gp.stamp_clock()`, or mapped from a device's own clock with
+  `gp.ClockOffset`. An instant in the future, or older than the event
+  margin, is refused.
+- **The edge-control refusals are public as `gp.EdgeNotConnected`,
+  `gp.EdgeNotAnswering` and `gp.EdgeAmbiguous`**, each with its
+  standard base and its `code`.
+- **`deployment_report()["licence"]["device_required"]` says whether a
+  run here needs a g.tec device: a frozen standalone application always
+  does, and so does a deployment whose licence cannot be determined.**
+- **A connection with the `tap` capability receives a copy of what an
+  edge sends on a stream**: its context, and every frame exactly as
+  sent.
+- **The wire contract's test vectors include frames every reader must
+  refuse, and frames of the superseded runtime dialect**, which decode
+  cleanly and which a reader must name rather than drop.
+- Every widget names its group box, every scope its root widget and
+  its plot, and `TimeSeriesScope` its control bar and the bar's
+  captions, readouts, step buttons and separator, so a C++ host can load
+  a `.ui` file saved from a scope and find each part by name.
+- **Every amplifier takes `channel_selection`, the channels it
+  acquires**, counted from 0: `GNautilus(channel_selection=[0, 2, 5])`
+  acquires three. Left out, it is every channel the device has.
+- **On a server, `get_control`, `set_control` and `invoke_action` reach
+  a node an edge runs**: the call goes to that edge and its answer comes
+  back. If the edge is not connected, does not answer within 5 s, or the
+  node names no edge while several are connected, the call is refused
+  with `ConnectionError`, `TimeoutError` or `LookupError`.
+  `gpype.API_VERSION` is 1.2.
+- **`Gate` passes events on while its control `open` is true, and
+  nothing while it is false**: a branch after a `Trigger` can be
+  switched while the pipeline runs. Its input refuses a continuous
+  stream.
+- **`EpochAverage.reset` is an action** a controlling process can
+  invoke while the pipeline runs.
+- **Every filter has a control `bypass`: while it is true, the filter
+  passes its input on unfiltered, and engaged again its output is what
+  it would have been had it never been bypassed.**
+- **A signal channel says what it measures, in `channel_types`, and
+  OSCAR and a common average act on EEG only**: `ChannelLabeler(types=)`
+  sets it, `.mat`, `.h5` and LSL carry it, and `LslReceiver` reads an
+  `EMG` channel as `emg`.
+- **Every amplifier takes `channel_types`, which says what an acquired
+  channel measures where it is not EEG**, so OSCAR in the amplifier's
+  own chain and a common average leave it out.
+
+- **`MainApp` exposes `window`, `widgets`, `window_of(widget)` and
+  `build_controls()`, and `MainApp(window_per_widget=True)` gives each
+  widget a top-level window of its own**, for a host that embeds or
+  exports the windows.
+- **The four scopes' views are controls**, through `get_control` and
+  `set_control` from any thread: `TimeSeriesScope` `amplitude_limit`
+  and `time_window`, `SpectrumScope` and `TriggerScope`
+  `amplitude_limit`, `ResultScope` `decimals` and `history`.
+- **The training's episodes have a Run tab with g.Pype Web, the browser
+  editor, opened at the episode's script**; where a browser cannot run
+  it, the tab says why and how to run it locally.
+
+### Changed
+
+- **Opening a Unicorn Hybrid Black no longer needs a licence**: g.Pype
+  requires gtec-unicorn 2.0.0, which has no `LicenseError`.
+- **g.Pype no longer depends on SymPy.**
+- The training's S5E3 to S5E5 show the presenter across the top of the
+  window and the signal and the average side by side under it; S5E4 and
+  S5E5 draw their averages at 10 µV a channel, where they drew 5.
+- The training's S5E4 and S5E5 mark their stimuli T and NT, F and CB,
+  in the colours of their averages, and draw the two averages without a
+  difference curve.
+- **A common average refuses a stream with no EEG channel**: one whose
+  channels are all typed otherwise, such as an LSL stream typed `ExG`,
+  needs `ChannelLabeler(types=...)` to say which channels are EEG.
+- **`GUSBamp` and `GHIamp` mark the column their counter overwrites
+  `auxiliary`, with no unit**, where it was a signal channel in
+  microvolts.
+- **A g.Nautilus's link quality and validation indicator and a
+  Unicorn's validation flag are `quality` channels, and still reach the
+  nodes downstream**: `Sync` consumes a `quality` channel only beside
+  an index, as a BCI Core sends one, and refuses a stream with an index
+  and two or more. `Interpolator` holds a `quality` channel instead of
+  refusing it.
+- **Every `GNautilus` extra has its own role whatever else is enabled**:
+  the digital input `trigger`, link quality and the validation
+  indicator `quality`, the accelerometer, counter and battery level
+  `auxiliary`.
+- **`LSLSender` writes a quality or index channel's type as `AUX`**,
+  where it wrote `Misc`.
+- **`MainApp.end_run()` ends a desktop run too, from any thread**: it
+  closes every window and `run()` returns.
+- **`TimeSeriesScope` keeps the time window being viewed across a
+  restart**, as it keeps the amplitude scale.
+- **A scope or `ResultScope` refuses a bool, NaN or infinity for a
+  numeric parameter, and `TimeSeriesScope` a `time_window` that rounds
+  onto 1 or 240 seconds.**
+- The SDK reference opens each amplifier's page with what the device
+  and the node give: channels, rates, extra channels, attestation,
+  OSCAR, `channel_selection` and `channel_types`.
+- Four of the training's episode titles name their topic first, as
+  *Arithmetic with Equation*; their pages keep their addresses.
+
+- **An `Equation` expression and a `TriggerScope` plot are computed
+  with NumPy in floating point, and may call only element-wise maths
+  functions** such as `sin`, `log10`, `clip` or `sqrt`. Complex numbers
+  and expressions over 4096 characters are refused. Every name but `pi`
+  and `E` is an input, SymPy's own such as `I` included: `beta` and
+  `gamma` work as band names, and `x` in `x - x + y` is still an input.
+  A comparison is 1.0 where it holds and 0.0 elsewhere, `and` and `or`
+  work element-wise, `cbrt` and `root` are real roots, and `@` follows
+  Python's precedence.
+- **An amplifier given no serial opens the one its kind opened last
+  for this user, else the only one available, and otherwise refuses
+  with a `RuntimeError` that names them**, where it used to open
+  whichever answered first.
+
+### Deprecated
+
+- **`channel_count` on `BCICore`, `GNautilus`, `GHIamp`, `GUSBamp` and
+  `HybridBlack`**: it still takes the first N channels, with a
+  `DeprecationWarning`; use `channel_selection=range(N)`.
+
+### Fixed
+
+- **A frame over 1 MiB reaches its receiver**: the broker and g.Pype's
+  client take messages up to 64 MiB, where a larger one than 1 MiB closed
+  the connection.
+- **A `TriggerScope` with several plots shows its legend above the
+  curves**, where it covered the first channels.
+- The training's S5E3 to S5E5 count the stimuli their paradigms present,
+  fifty tones, 240 tones and 150 images, where they said twice as many,
+  and how long a run takes.
+- **`Threshold` replaces level, release and dwell as one object**, so a
+  frame can no longer see a new level with an old release.
+- **`TriggerScope(amplitude_limit=None)` takes the default scale**,
+  where it failed on its first repaint.
+
+- **A g.Nautilus given no channels declares those its headset has**: it
+  declared 64 on a 16-channel headset, and OSCAR failed on the first
+  frame. g.Pype requires gtec_gds 1.8.0.
+- **A g.Nautilus with `enable_counter=True` declares its counter**, an
+  `auxiliary` channel with no unit after the accelerometer: it declared
+  one channel fewer than it delivered.
+- **A g.Nautilus declares its extras' units in the order it delivers
+  them**: accelerometer, counter, link quality, battery level, digital
+  input, validation indicator. With the digital input beside another
+  extra, its unit was on the wrong column.
+
+- **A pipeline with OSCAR enabled no longer stops when an electrode is
+  off**: g.Pype requires gtec_oscar 1.3.2, which no longer raises
+  `LinAlgError` about ten seconds after a channel starts reporting the
+  same value on every sample.
+
+- **A frozen application stopped because no g.tec device is attached
+  reports `ERROR` from `get_condition()`**, as any failed run does. It
+  read `Healthy` after the stop.
+- A runtime without the `lsl` extra loads a pipeline that names
+  `LslReceiver` or `LSLSender`: both import pylsl only where they run,
+  which on a distributed pipeline is never the server.
+- **A `TriggerScope` plot must be arithmetic**, as an `Equation`'s
+  expression must: names, numbers, operators and function calls.
+  Anything else is refused when the scope is built.
+- **A `TriggerScope` plot with no input is refused when the scope is
+  built**; it failed at every repaint.
+- **`ResultScope`'s history shows the values before the current one**,
+  as documented; its last entry repeated the current value.
+- **`TriggerScope` keeps a running sum per input instead of every
+  epoch**, so its memory and repaint time no longer grow over a run; a
+  scope with two inputs draws the first before the second has seen an
+  epoch, where every repaint failed until then.
+- **`EDFWriter` rounds each sample to the nearest 16-bit step**, so a
+  sample reads back within half a step; it was truncated toward zero,
+  up to just under a whole step off.
+- **`SpectrumScope` and `BandPower` space an odd FFT window's bins
+  correctly**; a 251-sample window was read with 250's spacing. `FFT`
+  declares its window in the context as `spectrum_window`.
+- The SDK reference names the `TimeSeriesScope` page `TimeSeriesScope`;
+  its card said "Markers".
+- The manual and `--ca-file`'s help say that an edge trusts the
+  certificate given in place of the system store; they said in addition
+  to it.
+- **`Router` refuses an output port that selects no channel when it is
+  built**;
+  the first frame stopped the run with `StopIteration`.
+
 ## [4.1.0] - 2026-10-09
 
 Every source, sink and widget is now the node itself: the pipeline

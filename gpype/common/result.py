@@ -119,6 +119,10 @@ class Channel:
     #: Hardware filters already applied, oldest first; empty when none
     #: were, or when the source does not record this.
     filters: tuple = ()
+    #: What a signal channel measures, from ``Constants.ChannelTypes``,
+    #: or None when not declared; a signal channel without one counts
+    #: as EEG.
+    type: Optional[str] = None
 
     @property
     def si_scale(self) -> Optional[float]:
@@ -230,6 +234,15 @@ class Result:
         return self._per_channel(Constants.Keys.CHANNEL_ROLES)
 
     @property
+    def types(self) -> Optional[list]:
+        """Per-channel types, or None when none describe these channels.
+
+        An entry is None on a non-signal channel, and on a signal
+        channel without a type, which counts as EEG.
+        """
+        return self._per_channel(Constants.Keys.CHANNEL_TYPES)
+
+    @property
     def units(self) -> Optional[list]:
         """Physical unit per channel, or None if none are recorded.
 
@@ -307,8 +320,9 @@ class Result:
     @property
     def channels(self) -> list:
         """One :class:`Channel` per channel: what a source states about
-        it -- name, role, unit, and GTC's calibration field set."""
+        it -- name, role, unit, GTC's calibration field set, and type."""
         names, roles, units = self.labels, self.roles, self.units
+        types = self.types
         gains = self._per_channel(Constants.Keys.CHANNEL_GAINS)
         offsets = self._per_channel(Constants.Keys.CHANNEL_OFFSETS)
         clipping = self._per_channel(Constants.Keys.CHANNEL_CLIPPING)
@@ -332,6 +346,7 @@ class Result:
                     if filters is None or filters[index] is None
                     else tuple(filters[index])
                 ),
+                type=None if types is None else types[index],
             )
             for index in range(self.channel_count)
         ]

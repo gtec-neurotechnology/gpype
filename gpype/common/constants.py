@@ -34,6 +34,11 @@ class Constants(ioc.Constants):
         #: Frame rate in Hz (frames per second, optional)
         FRAME_RATE: str = "frame_rate"
 
+        #: Samples in the window a spectrum was taken over, declared by
+        #: FFT beside its bin count: an odd window has as many bins as
+        #: the even window one sample shorter.
+        SPECTRUM_WINDOW: str = "spectrum_window"
+
         #: Factor by which to reduce the sampling rate
         DECIMATION_FACTOR: str = "decimation_factor"
 
@@ -47,6 +52,11 @@ class Constants(ioc.Constants):
 
         #: Name of the electrode system the labels come from, if any.
         MONTAGE_SYSTEM: str = "montage_system"
+
+        #: What each signal channel measures, from ChannelTypes, one
+        #: entry per channel; None on a non-signal channel. A signal
+        #: channel without a type counts as EEG (D-NODE-97).
+        CHANNEL_TYPES: str = "channel_types"
 
         #: Which edge builds a world-facing node, matched against
         #: ``LaunchConfig.edge_id``. A node configuration key rather than
@@ -262,18 +272,21 @@ class Constants(ioc.Constants):
 
         Roles say *how a channel must be treated*, so that multichannel
         operations do not have to infer meaning from channel position.
-        Labels say what a channel *is*; the two are independent.
+        Labels say what a channel *is*; the two are independent. What a
+        signal channel measures is its type, from ChannelTypes.
         """
 
-        #: Measured signal; what filters and spatial processing operate on
+        #: Continuous data processed numerically, measured or derived;
+        #: what filters operate on. Its type says what it measures.
         SIGNAL: str = "signal"
-        #: Position on the master timeline
+        #: Position on the master timeline; consumed by Sync
         INDEX: str = "index"
-        #: Event or marker channel; must never be filtered
+        #: Event codes; never filtered
         TRIGGER: str = "trigger"
-        #: Data validity, saturation or link quality indicator
+        #: Per-sample validity, link quality or saturation; never filtered
         QUALITY: str = "quality"
-        #: Auxiliary sensor, e.g. accelerometer or battery
+        #: Other device data, e.g. accelerometer, gyroscope, battery or
+        #: a counter; never filtered
         AUXILIARY: str = "auxiliary"
         #: Host time at which the sample beside it was acquired,
         #: wrapped as channels.wrap_time describes.
@@ -285,6 +298,38 @@ class Constants(ioc.Constants):
         #: acquisition, and the master-timeline fit built from those
         #: readings is then a fit to the network.
         TIMESTAMP: str = "timestamp"
+
+    class ChannelTypes:
+        """What a signal channel measures, as BIDS and MNE spell it.
+
+        Only a node that is about one type reads it: OSCAR and Reference
+        take EEG. A signal channel without a type counts as EEG.
+        """
+
+        #: Electroencephalography
+        EEG: str = "eeg"
+        #: Electrocorticography
+        ECOG: str = "ecog"
+        #: Stereo-electroencephalography
+        SEEG: str = "seeg"
+        #: Deep brain stimulation electrode
+        DBS: str = "dbs"
+        #: Electrooculography
+        EOG: str = "eog"
+        #: Electrocardiography
+        ECG: str = "ecg"
+        #: Electromyography
+        EMG: str = "emg"
+        #: Galvanic skin response
+        GSR: str = "gsr"
+        #: Respiration
+        RESP: str = "resp"
+        #: Photoplethysmography
+        PPG: str = "ppg"
+        #: Temperature
+        TEMP: str = "temp"
+        #: Any other signal, such as a classifier's prediction
+        MISC: str = "misc"
 
     class Residency:
         """Residency mode values for distributed pipeline execution."""

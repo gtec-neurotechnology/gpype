@@ -47,6 +47,15 @@ SECURE_SCHEME = "wss"
 #: And the one that means it is not.
 PLAIN_SCHEME = "ws"
 
+#: The largest WebSocket message g.Pype's broker and client take, in
+#: bytes: 64 MiB. A larger one closes the connection (1009, message too
+#: big). websockets' own default, 1 MiB, closed the connection on any
+#: frame over it -- an averaged epoch of 63 channels at 4800 Hz is
+#: 3.9 MB -- and said nothing about why. There is a limit at all because
+#: a peer could otherwise make the other end buffer a message of any
+#: size (D-BATCH-42); 64 MiB is what the C client accepts.
+MAX_MESSAGE_BYTES = 64 * 2**20
+
 
 def is_loopback(host: Optional[str]) -> bool:
     """Whether traffic to ``host`` stays on this machine.
@@ -155,7 +164,7 @@ class ClientTls:
     """What a connecting peer will accept from a listener.
 
     Attributes:
-        ca_file: A certificate or CA bundle to trust in addition to the
+        ca_file: A certificate or CA bundle to trust in place of the
             system store. This is how a self-signed deployment is
             verified rather than waved through.
         verify: Whether to verify the peer's certificate at all. Setting

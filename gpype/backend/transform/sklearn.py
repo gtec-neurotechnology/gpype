@@ -347,11 +347,17 @@ class Sklearn(Fittable, IONode):
         port_context_out = super().setup(data, port_context_in)
         out = port_context_out[PORT_OUT]
 
+        # A prediction and a component measure nothing one input channel
+        # did, so neither is EEG for OSCAR or a common average.
+        misc = Constants.ChannelTypes.MISC
         if self._is_classifier:
             out[Constants.Keys.CHANNEL_COUNT] = 1
             out.update(
                 channels.describe(
-                    [Constants.ChannelRoles.SIGNAL], ["prediction"], None
+                    [Constants.ChannelRoles.SIGNAL],
+                    ["prediction"],
+                    None,
+                    [misc],
                 )
             )
         elif self._estimator_class == "PCA":
@@ -363,6 +369,7 @@ class Sklearn(Fittable, IONode):
                         [Constants.ChannelRoles.SIGNAL] * int(width),
                         None,
                         None,
+                        [misc] * int(width),
                     )
                 )
         # A class index, a z-score or a component is in none of the

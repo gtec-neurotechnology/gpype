@@ -17,11 +17,11 @@ NONTARGET = 2  # the frequent one's
 
 if __name__ == "__main__":
 
-    app = gp.MainApp()
+    app = gp.MainApp(grid_size=[2, 2])
     p = gp.Pipeline()
 
-    # amp = gp.BCICore(channel_count=CHANNELS)
-    # amp = gp.GNautilus(sampling_rate=250, channel_count=CHANNELS)
+    # amp = gp.BCICore(channel_selection=range(CHANNELS))
+    # amp = gp.GNautilus(sampling_rate=250, channel_selection=range(CHANNELS))
     amp = gp.Generator(sampling_rate=250, channel_count=CHANNELS,
                        signal_frequency=10, signal_amplitude=15,
                        noise_amplitude=10)
@@ -38,13 +38,13 @@ if __name__ == "__main__":
     presenter = gp.ParadigmPresenter(PARADIGM)
     keyboard = gp.Keyboard()
 
-    # Filtered signal, codes and key presses side by side on one scope
+    # T and NT, in the colours of their averages in the trigger scope
     mk = gp.TimeSeriesScope.Markers
-    markers = [mk(color="r", label="target", channel=CHANNELS,
+    markers = [mk(color="r", label="T", channel=CHANNELS,
                   value=TARGET),
-               mk(color="g", label="nontarget", channel=CHANNELS,
+               mk(color="c", label="NT", channel=CHANNELS,
                   value=NONTARGET),
-               mk(color="c", label="M key", channel=CHANNELS + 1, value=77)]
+               mk(color="m", label="M key", channel=CHANNELS + 1, value=77)]
     scope = gp.TimeSeriesScope(amplitude_limit=50, time_window=10,
                                markers=markers,
                                hidden_channels=[CHANNELS, CHANNELS + 1])
@@ -62,23 +62,23 @@ if __name__ == "__main__":
     p.connect(keyboard, kept["in3"])
     p.connect(kept, gp.CsvWriter(file_name="AEPOddball.csv"))
 
-    # One trigger per code, and a scope with a curve per average and a
-    # third for their difference
+    # One trigger per code, and a scope that draws the two averages,
+    # T and NT, over each other in the markers' colours
     rare = gp.Trigger(time_pre=0.2, time_post=0.7, target=TARGET)
     frequent = gp.Trigger(time_pre=0.2, time_post=0.7, target=NONTARGET)
-    average = gp.TriggerScope(amplitude_limit=5,
-                              plots=["target", "nontarget",
-                                     "target-nontarget"])
+    average = gp.TriggerScope(amplitude_limit=10, plots=["T", "NT"],
+                              labels=["Target (T)", "Nontarget (NT)"],
+                              colors=["r", "c"])
     p.connect(notch60, rare)
     p.connect(presenter, rare[gp.Trigger.PORT_TRIGGER])
     p.connect(notch60, frequent)
     p.connect(presenter, frequent[gp.Trigger.PORT_TRIGGER])
-    p.connect(rare, average["target"])
-    p.connect(frequent, average["nontarget"])
+    p.connect(rare, average["T"])
+    p.connect(frequent, average["NT"])
 
-    app.add_widget(presenter)
-    app.add_widget(scope)
-    app.add_widget(average)
+    app.add_widget(presenter, grid_positions=[1, 2])
+    app.add_widget(scope, grid_positions=[3])
+    app.add_widget(average, grid_positions=[4])
 
     p.start()
     app.run()

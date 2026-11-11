@@ -149,6 +149,9 @@ class EDFWriter(FileWriter):
         self._markers = []
         self._channel_min = None
         self._channel_max = None
+        #: edflib's step and offset per channel, set with the ranges.
+        self._step = None
+        self._offset = None
 
     @property
     def file_extension(self) -> str:
@@ -196,6 +199,13 @@ class EDFWriter(FileWriter):
             ],
             dtype=np.float64,
         )
+        # edflib's own scale and offset, so samples are rounded here and
+        # written as digital values. Handed physical values, pyedflib
+        # 0.1.42 truncates toward zero, up to a whole step (measured).
+        self._step = (self._channel_max - self._channel_min) / (
+            DIGITAL_MAX - DIGITAL_MIN
+        )
+        self._offset = self._channel_max / self._step - DIGITAL_MAX
         signal_headers = [
             {
                 "label": labels[i],
@@ -285,15 +295,32 @@ class EDFWriter(FileWriter):
         self._buffer = np.vstack((self._buffer, block.astype(np.float64)))
         n = self._samples_per_record
         while self._buffer.shape[0] >= n:
-            record = np.ascontiguousarray(self._buffer[:n])
+            record = self._buffer[:n]
             self._buffer = self._buffer[n:]
-            self._writer.writeSamples(
-                [
-                    np.ascontiguousarray(record[:, ch])
-                    for ch in range(self._channel_count)
-                ]
-            )
+            self._writer.writeSamples(self._digital(record), digital=True)
             self._written += n
+
+    def _digital(self, record: np.ndarray) -> list:
+        """Round a record onto each channel's 16-bit grid.
+
+        A NaN is stored as the channel's minimum, as pyedflib stored it
+        when handed physical values (measured); an infinity goes to its
+        own end of the range.
+
+        Args:
+            record: Physical samples, shape (samples, channels).
+
+        Returns:
+            list: One contiguous int32 array per channel.
+        """
+        digital = np.rint(record / self._step - self._offset)
+        digital[np.isnan(digital)] = DIGITAL_MIN
+        np.clip(digital, DIGITAL_MIN, DIGITAL_MAX, out=digital)
+        digital = digital.astype(np.int32)
+        return [
+            np.ascontiguousarray(digital[:, ch])
+            for ch in range(self._channel_count)
+        ]
 
     def _close_file(self) -> None:
         """Flush the remaining partial record, annotate, warn, close.
@@ -308,12 +335,8 @@ class EDFWriter(FileWriter):
 
         if self._buffer is not None and self._buffer.shape[0] > 0:
             remainder = self._buffer.shape[0]
-            record = np.ascontiguousarray(self._buffer)
             self._writer.writeSamples(
-                [
-                    np.ascontiguousarray(record[:, ch])
-                    for ch in range(self._channel_count)
-                ]
+                self._digital(self._buffer), digital=True
             )
             self._written += remainder
 
@@ -331,7 +354,7 @@ class EDFWriter(FileWriter):
                 f"{self._clipped} sample value(s) fell outside the "
                 f"configured physical range "
                 f"[{self._physical_min}, {self._physical_max}] uV and "
-                f"were clipped by pyedflib with no exception raised. "
+                f"were clipped to it. "
                 f"Pass a wider physical_min/physical_max if this is "
                 f"unexpected.",
                 type=Constants.LogTypes.WARNING,

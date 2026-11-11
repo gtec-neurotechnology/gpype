@@ -38,7 +38,7 @@ if __name__ == "__main__":
     p.connect(decision, both["in2"])
     p.connect(both, names)
 
-    # The last four values beside the current one, one decimal
+    # The four values before the current one, one decimal
     readout = gp.ResultScope(name="decision", history=4, decimals=1)
     p.connect(names, readout)
 

@@ -435,6 +435,10 @@ class Widget:
         # Create layout structure: HBox -> GroupBox -> Content Layout
         box_layout = QHBoxLayout()  # Main horizontal container
         box = QGroupBox(name)  # Named group box for content
+        # An object name, so that a .ui file saved from this tree -- the
+        # route a C++ host takes to the same layout -- lets it find the
+        # box by name.
+        box.setObjectName("groupBox")
         box_layout.addWidget(box)
 
         # Create and assign the content layout within the group box.
@@ -467,6 +471,24 @@ class Widget:
         if qt_tree is not None:
             qt_tree.others.append(obj)
         return obj
+
+    def build_controls(self) -> None:
+        """Build the widget's controls now rather than on its first frame.
+
+        A scope builds its control bar on its first frame, so before any
+        data has arrived a saved ``.ui`` file or an embedding host sees
+        the layout without it. Call on the GUI thread. Does nothing on a
+        widget without controls, on a headless widget, or a second time.
+        """
+        if self.widget is None:
+            return
+        self._create_controls()
+
+    def _create_controls(self) -> None:
+        """Build the widget's controls; overridden by a widget that has any.
+
+        Must do nothing when the controls exist already.
+        """
 
     def run(self):
         """Start the automatic update timer for real-time visualization.

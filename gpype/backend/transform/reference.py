@@ -12,10 +12,12 @@ from ..core.io_node import IONode
 PORT_IN = Constants.Defaults.PORT_IN
 #: Default output port identifier
 PORT_OUT = Constants.Defaults.PORT_OUT
+#: The type of a pair whose channels differ in type
+_MISC = Constants.ChannelTypes.MISC
 
 
 class Reference(IONode):
-    """Re-references the signal channels against a chosen reference.
+    """Re-references the EEG channels against a chosen reference.
 
     An EEG channel is a voltage difference, and the electrode it is
     measured against is part of what the number means. Re-referencing
@@ -27,9 +29,12 @@ class Reference(IONode):
     - a single or linked electrode, e.g. one mastoid or the mean of both;
     - explicit bipolar pairs, each output being one difference.
 
-    Only measured-signal channels are referenced. Everything else is
-    carried through untouched, so a trigger or an in-band index is not
-    quietly turned into a difference against an average.
+    A common average and an electrode reference act on the EEG channels
+    only: the signal channels whose type is EEG or undeclared. Everything
+    else is carried through untouched, so neither a trigger nor an ECG
+    electrode is turned into a difference against an EEG reference. A
+    pair is the author's choice and may be of any type; it keeps the
+    type its two channels share, and is ``misc`` when they differ.
     """
 
     #: At most one of these -- "Give either 'reference' or 'pairs', not
@@ -62,9 +67,9 @@ class Reference(IONode):
 
         Args:
             reference: Channels to reference against, each a label or an
-                index. None means the common average over every signal
+                index. None means the common average over every EEG
                 channel. A single entry is a single electrode; two are a
-                linked pair.
+                linked pair. A signal channel of another type is refused.
             pairs: Explicit ``[active, reference]`` pairs, each entry a
                 label or an index. One output channel per pair.
             **kwargs: Additional arguments for the parent IONode.
@@ -159,7 +164,8 @@ class Reference(IONode):
         context = port_context_in[PORT_IN]
         opt = self.Configuration.OptionalKeys
 
-        self._split = channels.SignalSplit(context)
+        # Within EEG only, and never across types (D-NODE-97).
+        self._split = channels.SignalSplit(context, eeg_only=True)
         signal = (
             self._split.signal
             if not self._split.all_signal
@@ -177,9 +183,20 @@ class Reference(IONode):
             if channels.has_labels(context):
                 names = list(channels.labels_of(context))
                 labels = [f"{names[a]}-{names[r]}" for a, r in self._pairs]
+            # A difference is of its channels' type when they share
+            # one, and of no single type when they do not.
+            types = channels.types_of(context)
+            if types is not None:
+                kinds = [channels.resolved_type(kind) for kind in types]
+                types = [
+                    kinds[a] if kinds[a] == kinds[r] else _MISC
+                    for a, r in self._pairs
+                ]
             out = port_context_out[PORT_OUT]
             out[Constants.Keys.CHANNEL_COUNT] = len(self._pairs)
-            out.update(channels.describe(roles, labels, None))
+            out.update(channels.describe(roles, labels, None, types))
+            if types is None and Constants.Keys.CHANNEL_TYPES in out:
+                out[Constants.Keys.CHANNEL_TYPES] = None
             # A difference is in its channels' unit when they share one,
             # and in no single unit when they do not.
             units_key = Constants.Keys.CHANNEL_UNITS
@@ -195,12 +212,34 @@ class Reference(IONode):
 
         reference = self.config.get(opt.REFERENCE)
         if reference is None:
+            if len(signal) == 0:
+                raise ValueError(
+                    "A common average needs at least one EEG channel; "
+                    "the input declares none."
+                )
             self._ref_idx = np.asarray(signal, dtype=int)
         else:
             self._ref_idx = np.asarray(
                 [self._resolve(entry, context) for entry in reference],
                 dtype=int,
             )
+            types = channels.types_of(context)
+            roles = channels.roles_of(context)
+            foreign = [
+                f"{entry!r} ({types[i]})"
+                for entry, i in zip(reference, self._ref_idx.tolist())
+                if types is not None
+                and roles[i] == Constants.ChannelRoles.SIGNAL
+                and channels.resolved_type(types[i])
+                != Constants.ChannelTypes.EEG
+            ]
+            if foreign:
+                raise ValueError(
+                    f"Reference channel(s) {', '.join(foreign)} are not "
+                    f"EEG. The EEG channels are referenced, and never "
+                    f"against another type; use pairs to subtract one "
+                    f"channel from another."
+                )
         return port_context_out
 
     def step(self, data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:

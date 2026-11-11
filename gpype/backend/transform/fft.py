@@ -213,6 +213,11 @@ class FFT(IONode):
         bin_count = frame_size_out // 2 + 1
         port_context_out[PORT_OUT][Constants.Keys.FRAME_SIZE] = bin_count
         port_context_out[PORT_OUT][Constants.Keys.FRAME_RATE] = frame_rate
+        # The window too, which the bin count does not determine: an odd
+        # window has as many bins as the even one below it.
+        port_context_out[PORT_OUT][Constants.Keys.SPECTRUM_WINDOW] = int(
+            self.config[self.Configuration.Keys.WINDOW_SIZE]
+        )
 
         # Get window function configuration
         window_function = self.config[self.Configuration.Keys.WINDOW_FUNCTION]

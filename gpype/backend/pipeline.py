@@ -1,5 +1,6 @@
 import copy
 import logging
+import numbers
 import os
 import platform
 import sys
@@ -360,6 +361,11 @@ class Pipeline(ioc.Pipeline):
 
         # Registered here rather than by the caller, for the same reason.
         self.add_error_handler(self._record_failure)
+
+        #: Whether close() has run. A closed pipeline stays in the
+        #: registry below until it is collected, and answers no control
+        #: forwarded to this edge (edge_control._apply).
+        self._closed = False
 
         # So a GUI can find this pipeline without being handed it:
         # MainApp and Pipeline are built independently and never
@@ -2372,6 +2378,106 @@ class Pipeline(ioc.Pipeline):
         raise KeyError(f"no node with id '{node_id}' in this pipeline")
 
     @staticmethod
+    def _run_elsewhere(target) -> Optional[Node]:
+        """The node *target* carries, if another process runs it.
+
+        A node this process runs resolves to itself; one it does not, to
+        the chain built around it, whose core is constructed here but
+        never run (``_resolve_node``).
+
+        Args:
+            target: What ``_resolve_node`` returned.
+
+        Returns:
+            The node, or None when it runs here.
+        """
+        from .core._private import assembly, wrapping
+
+        core = wrapping.core_of(target)
+        if core is None or core is target or assembly.builds_core_here(core):
+            return None
+        return core
+
+    def _runs_here(self, node_id: str) -> bool:
+        """Whether this pipeline holds the node *node_id* and runs it.
+
+        What an edge asks before applying a forwarded control.
+
+        Args:
+            node_id: A document id.
+
+        Returns:
+            True if the node is this pipeline's and this process runs it.
+        """
+        try:
+            target = self._resolve_node(node_id)
+        except KeyError:
+            return False
+        return self._run_elsewhere(target) is None
+
+    @staticmethod
+    def _forward(
+        node: Node,
+        subject: str,
+        op: str,
+        arg: Optional[dict] = None,
+        action: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Have the edge that runs *node* answer a control for it.
+
+        Only a server forwards: it holds the broker every edge dials, and
+        the control plane that authorised the call talks to it alone
+        (D-NODE-93). An edge holds no route to another edge.
+
+        Args:
+            node: The node, as constructed in this process.
+            subject: How messages name it.
+            op: ``get``, ``set`` or ``invoke``.
+            arg: The update or the action's argument.
+            action: The action's name, for ``invoke``.
+
+        Returns:
+            The node's answer: a dict, or None for an action that
+            reports nothing.
+
+        Raises:
+            AttributeError: Outside a server, or for an action name that
+                is not a non-empty string.
+            KeyError: If the node has no document id to address it by.
+            TypeError: If a set's update is not a dict, or a get or set
+                answered something other than a dict.
+        """
+        from .core._private import assembly, edge_control
+
+        if not assembly.is_server():
+            raise AttributeError(
+                f"{subject} runs on another edge; a control reaches it "
+                f"through the server."
+            )
+        node_id = _node_id_of(node)
+        if node_id is None:
+            raise KeyError(f"{subject} has no document id to address it by.")
+        # Refused here as they are locally, rather than sent as something
+        # the edge would drop and the caller wait out.
+        if op == "set" and not isinstance(arg, dict):
+            raise TypeError(
+                f"control update must be a dict, got {type(arg).__name__}."
+            )
+        if op == "invoke" and not (isinstance(action, str) and action):
+            raise AttributeError(f"{subject} declares no action {action!r}")
+        result = edge_control.forward(
+            node_id, assembly.edge_id_of(node), op, arg=arg, action=action
+        )
+        if op == "invoke" and result is None:
+            return None
+        if not isinstance(result, dict):
+            raise TypeError(
+                f"{subject} answered {type(result).__name__} from its edge, "
+                f"not a dict."
+            )
+        return dict(result)
+
+    @staticmethod
     def _control_names(node_id: Union[str, Node]) -> tuple:
         """How control messages name the node they were addressed at.
 
@@ -2551,9 +2657,14 @@ class Pipeline(ioc.Pipeline):
             AttributeError: If the node declares no control channel.
             TypeError: If the node's answer is not a JSON-representable
                 dict.
+            ConnectionError, TimeoutError, LookupError: On a server, for
+                a node an edge runs: see :meth:`set_control`.
         """
         node = self._resolve_node(node_id)
         subject, prefix = self._control_names(node_id)
+        elsewhere = self._run_elsewhere(node)
+        if elsewhere is not None:
+            return self._forward(elsewhere, subject, "get")
         if not has_control(node):
             raise AttributeError(f"{subject} declares no control channel.")
         getter, _ = resolve_control(node)
@@ -2572,6 +2683,11 @@ class Pipeline(ioc.Pipeline):
         get-before-set to avoid overwriting each other. Any key the
         node's own ``get_control`` does not report is refused **before
         the node sees it** -- the getter is the key set.
+
+        On a server, a node an edge runs answers too: the update is
+        forwarded over the broker to the edge process that announced the
+        node's edge id, applied there, and its answer or error returned
+        here (D-NODE-92). The three control methods behave alike.
 
         Args:
             node_id: The node's document id, or the node itself.
@@ -2592,9 +2708,18 @@ class Pipeline(ioc.Pipeline):
             ValueError: Whatever the node raises when the resulting
                 combination is not usable. Propagated deliberately: only
                 the node knows its own cross-field rules.
+            ConnectionError: On a server, if no connected edge runs the
+                node, or it left before answering (``EdgeNotConnected``).
+            TimeoutError: On a server, if that edge did not answer in
+                time (``EdgeNotAnswering``).
+            LookupError: On a server, if the node names no edge and
+                several are connected (``EdgeAmbiguous``).
         """
         node = self._resolve_node(node_id)
         subject, prefix = self._control_names(node_id)
+        elsewhere = self._run_elsewhere(node)
+        if elsewhere is not None:
+            return self._forward(elsewhere, subject, "set", arg=arg)
         if not has_control(node):
             raise AttributeError(f"{subject} declares no control channel.")
         getter, setter = resolve_control(node)
@@ -2629,6 +2754,8 @@ class Pipeline(ioc.Pipeline):
             TypeError: If *arg* is not a dict, or the result is not a
                 JSON-representable dict or None.
             ValueError: Whatever the action itself raises.
+            ConnectionError, TimeoutError, LookupError: On a server, for
+                a node an edge runs: see :meth:`set_control`.
         """
         if not isinstance(arg, dict):
             raise TypeError(
@@ -2637,6 +2764,11 @@ class Pipeline(ioc.Pipeline):
             )
         node = self._resolve_node(node_id)
         subject, prefix = self._control_names(node_id)
+        elsewhere = self._run_elsewhere(node)
+        if elsewhere is not None:
+            return self._forward(
+                elsewhere, subject, "invoke", arg=arg, action=name
+            )
         method = resolve_action(node, name)
         if method is None:
             raise AttributeError(
@@ -3017,8 +3149,15 @@ class Pipeline(ioc.Pipeline):
         # after that. A start() in either window would be skipped or
         # would inherit that record, so it waits the run out first.
         self._await_failing_stop()
+        # ioiocore skips a start() of a pipeline already running. Nothing
+        # of a replay may be touched by it either: re-anchoring the clock,
+        # zeroing the frame counts or re-ordering the cores of a replay
+        # mid-run cut a fast one short (measured: 344 rows of 756).
+        already_running = self.get_state() == ioc.Constants.States.RUNNING
         self._validate()
         self._refuse_batch_without_run()
+        if not already_running:
+            self._check_fast_replay()
 
         # Before anything reads the stamp clock -- the raw recording's
         # origin just below included -- because the offset can be
@@ -3036,11 +3175,11 @@ class Pipeline(ioc.Pipeline):
         # first block, so the reset has to happen while none of them is
         # running, and start() is the only such moment.
         launch = LaunchConfig.get()
-        if launch.load_from:
+        if launch.load_from and not already_running:
             from .sources.base.raw import ReplayClock
 
             ReplayClock.reset()
-        if launch.save_as:
+        if launch.save_as and not already_running:
             # The same argument on the recording side. The run object
             # lives as long as the pipeline, so without this a pipeline
             # started a second time records block times relative to the
@@ -3134,7 +3273,20 @@ class Pipeline(ioc.Pipeline):
         for node in self._provenance_consumers():
             node.attach_provenance(record)
 
+        # Last before the nodes run: the queues were cleared above, and
+        # nothing may be handed to a node before it is counted.
+        if not already_running:
+            self._prepare_replay(launch)
+
         super().start()
+
+        # A fast replay emits nothing until every node has started: a
+        # frame reaching a node not yet started is taken later, on this
+        # thread, out of the replay's order.
+        if not already_running and getattr(self, "_replay_ordered", False):
+            from .sources.base.raw import ReplayOrder
+
+            ReplayOrder.release()
 
         # Only now, once the pipeline is actually running: the case where
         # a device must be *reachable* and none attested as a source. See
@@ -3368,6 +3520,358 @@ class Pipeline(ioc.Pipeline):
                 f"but its sources disagree: {names}."
             )
         return next(iter(modes))
+
+    # -------------------------------------------------------- the replay
+
+    #: Slice a wait for a replay is taken in, in seconds, so that a stop
+    #: or a failure ends it rather than the timeout.
+    REPLAY_WAIT_SLICE_S = 0.05
+
+    #: Poll interval while the last replayed frames cross the pipeline.
+    REPLAY_DRAIN_POLL_S = 0.002
+
+    def _replay_cores(self) -> list:
+        """Every ``load_from`` replay core this pipeline runs.
+
+        Returns:
+            The cores, chain internals included, each once.
+        """
+        from .sources.base.raw import _RawReplayCore
+
+        found: list = []
+        for node, _ in self._walk_nodes():
+            if isinstance(node, _RawReplayCore) and not any(
+                n is node for n in found
+            ):
+                found.append(node)
+        return found
+
+    def _live_sources(self, cores: list) -> list:
+        """The sources running beside *cores* that are not replays.
+
+        A source in a chain written by hand that does not call the
+        recording stage keeps its own core under ``load_from``;
+        ``_warn_untapped_sources`` says so at validation.
+
+        Args:
+            cores: The pipeline's replay cores.
+
+        Returns:
+            Those sources.
+        """
+        return [
+            node
+            for node in self._sources()
+            if not any(node is core for core in cores)
+        ]
+
+    def _check_fast_replay(self) -> None:
+        """Refuse what a replay faster than recorded cannot run beside.
+
+        Such a replay emits ahead of the clock or behind it, and every
+        stamp in the process is read against the replay's own clock
+        while it runs (D-BATCH-110) -- its order, its clock and that
+        reference are process-wide. So it runs alone: not beside a live
+        source in its own pipeline, nor beside another pipeline running
+        in this process, either way round (D-BATCH-111). A batch replay
+        has no pace to set, so a speed other than 1 on one is refused
+        rather than ignored. At speed 1 the clocks agree, and the
+        mixture of a live source and a replay only warns.
+
+        Raises:
+            ValueError: If a source this pipeline runs live sits beside
+                a fast replay, or a batch replay is given a speed.
+            RuntimeError: If a fast replay would run beside another
+                running pipeline of this process.
+        """
+        launch = LaunchConfig.get()
+        cores = self._replay_cores() if launch.load_from else []
+        fast_here = any(core.speed != 1.0 for core in cores)
+        others = Pipeline._running_pipelines(exclude=self)
+        fast_there = any(
+            getattr(pipeline, "_replay_ordered", False) for pipeline in others
+        )
+        if others and (fast_here or fast_there):
+            raise RuntimeError(
+                "a replay faster than recorded runs alone in its process: "
+                "while it runs, every stamp is read against its own "
+                "clock, and another pipeline's would be read against it "
+                "too. "
+                + (
+                    "Another pipeline of this process is running; stop "
+                    "it first, or replay at replay_speed 1."
+                    if fast_here
+                    else "One is running in this process; wait for it "
+                    "and stop it first."
+                )
+            )
+        if not fast_here:
+            return
+        batch = [
+            core
+            for core in cores
+            if core.EXECUTION_MODE == Constants.ExecutionMode.BATCH
+        ]
+        if batch:
+            raise ValueError(
+                f"this run was recorded by a batch pipeline, and run() "
+                f"replays it as one block with no pace to set: "
+                f"replay_speed={batch[0].speed:g} would change nothing. "
+                f"Replay it at replay_speed 1."
+            )
+        live = self._live_sources(cores)
+        if not live:
+            return
+        names = ", ".join(
+            sorted(naming.public_name(type(node).__name__) for node in live)
+        )
+        raise ValueError(
+            f"{names} acquires live beside a replay at replay_speed="
+            f"{cores[0].speed:g}, which runs ahead of the clock or "
+            f"behind it: the two would share no instant at all. A source "
+            f"in a chain written by hand is not replayed; replay at speed "
+            f"1, or let the pipeline build the source's chain."
+        )
+
+    def _prepare_replay(self, launch: LaunchConfig) -> None:
+        """Count the frames in flight, and order a fast replay's blocks.
+
+        Called by start() just before the nodes run, under
+        ``load_from`` only: :class:`~.sources.base.raw.InFlight` is what
+        :meth:`wait_until_replayed` waits on, and at a speed other than
+        1 :class:`~.sources.base.raw.ReplayOrder` emits the run's blocks
+        one at a time, in their recorded order, as fast as the pipeline
+        takes them (D-BATCH-110).
+
+        Args:
+            launch: The launch configuration.
+        """
+        if not launch.load_from:
+            return
+        from .sources.base import raw
+
+        cores = [
+            core
+            for core in self._replay_cores()
+            if core.EXECUTION_MODE == Constants.ExecutionMode.REALTIME
+        ]
+        if not cores:
+            return
+        nodes: list = [node for node, _ in self._walk_nodes()]
+        # And what add_node() added without connecting it, which only
+        # ioiocore's own list holds.
+        for node in list(getattr(self._imp, "_nodes", None) or []):
+            nodes.append(node)
+            nodes.extend(getattr(node, "internal_nodes", None) or [])
+        flight = getattr(self, "_replay_flight", None) or raw.InFlight()
+        flight.log = self.log
+        flight.instrument(nodes)
+        self._replay_flight = flight
+        if any(core.speed != 1.0 for core in cores):
+            raw.ReplayOrder.begin(cores, flight)
+            self._replay_ordered = True
+
+    def _end_replay_order(self) -> None:
+        """Stop ordering this pipeline's replay, if it ordered one."""
+        if not getattr(self, "_replay_ordered", False):
+            return
+        self._replay_ordered = False
+        from .sources.base.raw import ReplayOrder
+
+        ReplayOrder.end()
+
+    def wait_until_replayed(self, timeout: Optional[float] = None) -> bool:
+        """Wait until a ``load_from`` replay has left the pipeline.
+
+        Replayed means two things, in this order: every replayed source
+        has emitted the last frame it recorded, and every frame any node
+        was handed has left that node -- processed, and passed on or, at
+        a sink, consumed. So once this returns True a ``Collector`` holds
+        every row the replay will give it, at any ``replay_speed``, and
+        nobody has to watch its row count stop growing (D-BATCH-112).
+
+        What a node holds back by design is not in flight, and stays
+        held, as at the end of a live run: the last frames the event
+        margin delays (40 ms by default), an event a ``Sync`` holds for
+        a master frame that never comes, and frames queued at a node with
+        two synchronous inputs once the other one has ended. On an edge,
+        a frame has left when its ``Link`` has taken it.
+
+        The pipeline keeps running, because the end of a realtime replay
+        is silence and not a stop: call ``stop()`` afterwards as after
+        any run. This blocks the calling thread; in an application with
+        a window, ask with ``timeout=0`` from a timer instead.
+
+        Args:
+            timeout: Seconds to wait at most. None waits as long as it
+                takes; 0 asks and returns at once.
+
+        Returns:
+            True once replayed. False if *timeout* passed first, or the
+            pipeline was stopped while this waited.
+
+        Raises:
+            RuntimeError: If this process is not replaying (no
+                ``load_from``), if this pipeline replays no source -- a
+                server, whose edges replay -- if it is not running, or
+                if this interpreter has no threads to replay on
+                (Pyodide). And, naming the node, if the run fails while
+                this waits.
+            ValueError: If the replay is a batch one, which ``run()``
+                drives and returns from once replayed; if a live source
+                runs beside the replayed ones, which never ends; or if
+                *timeout* is negative or not a number.
+            TypeError: If *timeout* is not a number.
+        """
+        deadline = self._replay_deadline(timeout)
+        cores = self._replay_cores_to_wait_for()
+        flight = getattr(self, "_replay_flight", None)
+        if flight is None or not flight.complete:
+            raise RuntimeError(
+                "this run's frames could not be counted through every "
+                "node -- the ioiocore installed does not expose the "
+                "ports and cycles g.Pype counts -- so there is no way to "
+                "tell when the last one has left. Install the ioiocore "
+                "this g.Pype declares."
+            )
+
+        def remaining() -> Optional[float]:
+            if deadline is None:
+                return self.REPLAY_WAIT_SLICE_S
+            return max(
+                0.0, min(self.REPLAY_WAIT_SLICE_S, deadline - time.monotonic())
+            )
+
+        def expired() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
+
+        for core in cores:
+            while not core.replayed(remaining()):
+                if self._replay_interrupted() or expired():
+                    return False
+        if flight.handed() == 0 and any(core._blocks for core in cores):
+            # A replayed block always reaches at least its Sync's port,
+            # so a count that saw nothing is a count that does not work
+            # -- an ioiocore whose ports were wrapped and never called.
+            raise RuntimeError(
+                "this run's frames were emitted and none was counted "
+                "arriving at a node, so the ioiocore installed delivers "
+                "frames in a way g.Pype does not count, and there is no "
+                "way to tell when the last one has left. Install the "
+                "ioiocore this g.Pype declares."
+            )
+        while not flight.settled():
+            if self._replay_interrupted() or expired():
+                return False
+            time.sleep(self.REPLAY_DRAIN_POLL_S)
+        self.raise_if_failed()
+        return True
+
+    @staticmethod
+    def _replay_deadline(timeout) -> Optional[float]:
+        """When a wait for a replay gives up, on ``time.monotonic``.
+
+        Args:
+            timeout: Seconds, or None for never.
+
+        Returns:
+            The deadline, or None.
+
+        Raises:
+            TypeError: If *timeout* is not a number.
+            ValueError: If it is negative or not a number.
+        """
+        if timeout is None:
+            return None
+        if isinstance(timeout, bool) or not isinstance(timeout, numbers.Real):
+            raise TypeError(
+                f"timeout must be a number of seconds or None, got "
+                f"{type(timeout).__name__} {timeout!r}."
+            )
+        if timeout != timeout or timeout < 0:
+            raise ValueError(
+                f"timeout must be 0 or more seconds, or None to wait as "
+                f"long as it takes; got {timeout!r}."
+            )
+        return time.monotonic() + float(timeout)
+
+    def _replay_cores_to_wait_for(self) -> list:
+        """The replay cores a wait applies to, or why there is none.
+
+        Returns:
+            The realtime replay cores of this running pipeline.
+
+        Raises:
+            RuntimeError: See :meth:`wait_until_replayed`.
+            ValueError: See :meth:`wait_until_replayed`.
+        """
+        from .core._private import threads
+
+        launch = LaunchConfig.get()
+        if not threads.available():
+            raise RuntimeError(
+                "wait_until_replayed() blocks the thread it is called on, "
+                "and this interpreter has only that one: a replay's "
+                "schedule runs on a thread of its own, so nothing "
+                "replays here."
+            )
+        if not launch.load_from:
+            raise RuntimeError(
+                "wait_until_replayed() waits for a load_from replay, and "
+                "this process is not replaying one: LaunchConfig."
+                "load_from is not set. A live source never runs out."
+            )
+        cores = self._replay_cores()
+        if not cores:
+            if launch.residency == Constants.Residency.SERVER:
+                raise RuntimeError(
+                    "this process is a server, and a server builds no "
+                    "source: the edge that holds a source replays it. "
+                    "Wait on that edge's pipeline."
+                )
+            raise RuntimeError(
+                "this pipeline replays no source, so there is nothing "
+                "to wait for."
+            )
+        if any(
+            core.EXECUTION_MODE == Constants.ExecutionMode.BATCH
+            for core in cores
+        ):
+            raise ValueError(
+                "this run was recorded by a batch pipeline and replays as "
+                "one, so run() drives it and returns once the recording "
+                "has left the pipeline. There is nothing to wait for."
+            )
+        live = self._live_sources(cores)
+        if live:
+            names = ", ".join(
+                sorted(naming.public_name(type(n).__name__) for n in live)
+            )
+            raise ValueError(
+                f"{names} acquires live beside the replayed sources, and "
+                f"a live source never runs out, so its frames would never "
+                f"have all left. A source in a chain written by hand is "
+                f"not replayed."
+            )
+        if self.get_state() != ioc.Constants.States.RUNNING:
+            raise RuntimeError(
+                "wait_until_replayed() waits for a running replay, and "
+                "this pipeline is not running: call it after start() and "
+                "before stop()."
+            )
+        return cores
+
+    def _replay_interrupted(self) -> bool:
+        """Whether a wait for a replay has to end before it has replayed.
+
+        Returns:
+            True if the pipeline is no longer running.
+
+        Raises:
+            RuntimeError: If the run failed, naming the node.
+        """
+        self.raise_if_failed()
+        return self.get_state() != ioc.Constants.States.RUNNING
 
     def run(self) -> Union[Result, dict, None]:
         """Process a recording from end to end and return the results.
@@ -3891,20 +4395,16 @@ class Pipeline(ioc.Pipeline):
             return
 
         def on_absent(presence) -> None:
+            # Only logged: ioiocore's monitor takes the error from there,
+            # as it does a node's, so the run ends the way every failed
+            # run does -- condition ERROR, stopped, recorded as the
+            # failure. Stopping here as well ended the monitor before it
+            # had read the error, and the stopped run read Healthy.
             self.log(
                 f"stopping: this application runs only with a g.tec "
                 f"device attached: {presence.detail}",
                 type=ioc.Constants.LogTypes.ERROR,
             )
-            # Recorded as the run's failure, so an application polling
-            # `failure` can tell this stop from an operator's.
-            entry = self.get_last_error()
-            if entry is not None:
-                self._record_failure(entry)
-            try:
-                self.stop()
-            except Exception:
-                pass
 
         def on_present(presence) -> None:
             self.log(
@@ -4059,6 +4559,9 @@ class Pipeline(ioc.Pipeline):
         try:
             super().stop()
         finally:
+            # After the nodes: a replay core stopped here stops waiting
+            # for its turn by itself, and one woken first would emit.
+            self._end_replay_order()
             # Discard the timeline so a later pipeline in this process
             # starts with no master and no epoch.
             release_timeline(self)
@@ -4074,6 +4577,9 @@ class Pipeline(ioc.Pipeline):
         implementation, bypassing this class's stop(), so the timeline
         has to be discarded here as well. Safe to call repeatedly.
         """
+        # First, so a control forwarded to this edge from now on goes to
+        # a pipeline that replaced this one (D-CORE-136).
+        self._closed = True
         self._await_failing_stop()
         self._cancel_deferred_device_check()
         self._cancel_stream_report()
@@ -4081,6 +4587,7 @@ class Pipeline(ioc.Pipeline):
         try:
             super().close()
         finally:
+            self._end_replay_order()
             release_timeline(self)
             release_entitlement(self)
             # And a verdict supplied for a run that never started, so it

@@ -11,7 +11,7 @@ if __name__ == "__main__":
     # across the groups is the usual EEG montage; separate groups record
     # electrically isolated signals, EEG in one and EMG in another.
     # enable_trigger appends the digital input as one more channel
-    source = gp.GUSBamp(sampling_rate=256, channel_count=16,
+    source = gp.GUSBamp(sampling_rate=256,
                         enable_trigger=True,
                         common_ground=[True, True, True, True],
                         common_reference=[True, True, True, True])

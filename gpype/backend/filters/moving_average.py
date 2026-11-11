@@ -35,6 +35,7 @@ class MovingAverage(GenericFilter):
         self,
         window_size: int,
         window_function: Optional[str] = None,
+        bypass: bool = False,
         **kwargs,
     ):
         """Initialize the moving average filter.
@@ -45,6 +46,9 @@ class MovingAverage(GenericFilter):
             window_function: Type of window function to apply. Supported
                 functions include 'boxcar', 'hamming', 'hanning', etc.
                 Defaults to 'boxcar'.
+            bypass: Pass the input through unaveraged, until the control
+                ``bypass`` changes it. A change lasts across a restart,
+                as every control's does.
             **kwargs: Additional arguments passed to parent GenericFilter.
 
         Raises:
@@ -87,5 +91,6 @@ class MovingAverage(GenericFilter):
             a=a,
             window_size=window_size,
             window_function=window_function,
+            bypass=bypass,
             **kwargs,
         )

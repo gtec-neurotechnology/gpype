@@ -10,6 +10,8 @@ with application entry points.
 from __future__ import annotations
 
 import argparse
+import math
+import numbers
 import os
 import socket
 import sys
@@ -76,6 +78,43 @@ def check_edge_id(value, what: str = "edge_id") -> Optional[str]:
     return value
 
 
+def check_replay_speed(value, what: str = "replay_speed") -> float:
+    """Return *value* as a replay speed, or refuse it.
+
+    One is the pace the run was recorded at, zero as fast as the
+    pipeline behind the replay can take it, and any other positive
+    number that multiple of the recorded pace.
+
+    Args:
+        value: The candidate.
+        what: What is being checked, for the message.
+
+    Returns:
+        The speed, as a float.
+
+    Raises:
+        TypeError: If *value* is not a real number -- a NumPy scalar is
+            one. A bool is refused too:
+            ``True`` would replay at the recorded pace and ``False`` as
+            fast as possible, which nobody means by writing either.
+        ValueError: If it is negative, infinite or not a number.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise TypeError(
+            f"{what} must be a number -- 1 replays at the recorded pace, "
+            f"0 as fast as the pipeline can take it -- got "
+            f"{type(value).__name__} {value!r}."
+        )
+    speed = float(value)
+    if math.isnan(speed) or math.isinf(speed) or speed < 0:
+        raise ValueError(
+            f"{what} must be 0 or a positive, finite number, got "
+            f"{value!r}: 1 replays at the recorded pace, 0 as fast as "
+            f"the pipeline can take it, and 4 four times as fast."
+        )
+    return speed
+
+
 def _reset_raw_state() -> None:
     """Clear the raw-recording state that outlives a configuration.
 
@@ -100,6 +139,8 @@ def _reset_raw_state() -> None:
     raw.reset_stream_keys()
     raw.RawRun.reset()
     raw.ReplayClock.reset()
+    # Not a fast replay that is still running: see ReplayOrder.end.
+    raw.ReplayOrder.end(idle_only=True)
 
 
 class _SilentParser(argparse.ArgumentParser):
@@ -184,7 +225,7 @@ class LaunchConfig:
     #: PEM private key, if it is not inside ``certfile``.
     keyfile: Optional[Path] = None
 
-    #: A certificate an EDGE should trust in addition to the system
+    #: A certificate or CA bundle an EDGE trusts in place of the system
     #: store. How a self-signed deployment is verified rather than
     #: waved through.
     ca_file: Optional[Path] = None
@@ -228,6 +269,12 @@ class LaunchConfig:
     #: Replay a run recorded by ``save_as``, in place of every source's
     #: own core. The run directory, or its manifest.
     load_from: Optional[str] = None
+
+    #: How fast ``load_from`` replays: 1 at the pace the run was
+    #: recorded, 0 as fast as the pipeline behind it can take the
+    #: frames, any other positive number that multiple of the recorded
+    #: pace. Anything but 1 is a standalone replay's only (D-BATCH-111).
+    replay_speed: float = 1.0
 
     # Singleton instance
     _instance: Optional["LaunchConfig"] = None
@@ -294,6 +341,11 @@ class LaunchConfig:
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         parser.add_argument("--save-as", dest="save_as", default=None)
         parser.add_argument("--load-from", dest="load_from", default=None)
+        # A string here, so a malformed speed cannot fail this parse and
+        # take --load-from down with it.
+        parser.add_argument(
+            "--replay-speed", dest="replay_speed", default=None
+        )
         try:
             parsed, _ = parser.parse_known_args(
                 sys.argv[1:] if args is None else args
@@ -314,6 +366,15 @@ class LaunchConfig:
             recovered["save_as"] = parsed.save_as
         if parsed.load_from:
             recovered["load_from"] = parsed.load_from
+            # Only beside the replay it paces, and only a speed
+            # configure() would accept: a refusal here would raise from
+            # inside a node constructor, which this path exists to avoid.
+            try:
+                recovered["replay_speed"] = check_replay_speed(
+                    float(parsed.replay_speed)
+                )
+            except (TypeError, ValueError):
+                pass
         return recovered
 
     @classmethod
@@ -331,6 +392,7 @@ class LaunchConfig:
         save_as: Optional[str] = None,
         load_from: Optional[str] = None,
         edge_id: Optional[str] = None,
+        replay_speed: float = 1.0,
     ) -> "LaunchConfig":
         """Configure the global launch settings.
 
@@ -361,16 +423,22 @@ class LaunchConfig:
             edge_id: Which edge this process is. EDGE residency only;
                 falls back to ``GPYPE_EDGE_ID`` in the environment. See
                 :attr:`edge_id`.
+            replay_speed: How fast ``load_from`` replays: 1 at the
+                recorded pace, 0 as fast as the pipeline can take it,
+                4 four times as fast. See :attr:`replay_speed`.
 
         Returns:
             The configured LaunchConfig instance.
 
         Raises:
             ValueError: If residency is invalid or required params
-                missing, if both save_as and load_from are given, or if
+                missing, if both save_as and load_from are given, if
                 an edge_id is given outside EDGE residency or is not a
-                usable name.
-            TypeError: If edge_id is not a string.
+                usable name, or if replay_speed is negative or not
+                finite, or is not 1 without load_from or outside
+                STANDALONE residency.
+            TypeError: If edge_id is not a string, or replay_speed is
+                not a number.
             InsecureTransportError: If the endpoint is plaintext and
                 names a host reachable from a network, and that was not
                 asked for. The samples on this socket are the
@@ -388,6 +456,9 @@ class LaunchConfig:
                 "process to record its own replay. Run them as two "
                 "runs."
             )
+        replay_speed = cls._resolve_replay_speed(
+            replay_speed, residency, load_from
+        )
         if residency != Constants.Residency.STANDALONE:
             check_endpoint_allowed(
                 endpoint, allow_insecure, "exchange data with"
@@ -419,6 +490,7 @@ class LaunchConfig:
         cls._instance.data_tokens = data_tokens
         cls._instance.save_as = save_as
         cls._instance.load_from = load_from
+        cls._instance.replay_speed = replay_speed
 
         # A stream's key is its class plus an ordinal in construction
         # order, so the counter has to start where the pipeline does.
@@ -524,6 +596,7 @@ class LaunchConfig:
             save_as=getattr(parsed, "save_as", None),
             load_from=getattr(parsed, "load_from", None),
             edge_id=getattr(parsed, "edge_id", None),
+            replay_speed=getattr(parsed, "replay_speed", 1.0),
         )
 
     @classmethod
@@ -598,8 +671,8 @@ class LaunchConfig:
             type=Path,
             default=None,
             dest="ca_file",
-            help="A certificate this process should trust in addition "
-            "to the system store. How an edge verifies a "
+            help="A certificate or CA bundle this process trusts in "
+            "place of the system store. How an edge verifies a "
             "self-signed server.",
         )
 
@@ -629,6 +702,17 @@ class LaunchConfig:
             help="Replay a run recorded with --save-as in place of "
             "every source, reproducing its block boundaries and "
             "timing. Takes the run directory.",
+        )
+
+        parser.add_argument(
+            "--replay-speed",
+            type=float,
+            default=1.0,
+            dest="replay_speed",
+            help="How fast --load-from replays: 1 at the recorded pace "
+            "(default), 0 as fast as the pipeline can take it, 4 four "
+            "times as fast. Every event lands on the same sample at "
+            "every speed. Standalone residency only.",
         )
 
     def bind_hosts(self):
@@ -743,6 +827,55 @@ class LaunchConfig:
         else:
             what = "edge_id (--edge-id)"
         return check_edge_id(edge_id, what)
+
+    @classmethod
+    def _resolve_replay_speed(
+        cls, replay_speed, residency: str, load_from: Optional[str]
+    ) -> float:
+        """The replay speed this process runs with, checked.
+
+        A speed other than 1 is refused where it would be ignored or
+        go wrong rather than accepted and dropped (D-BATCH-111):
+        without ``load_from`` nothing is replayed, so a fast replay the
+        operator asked for would quietly be a live run. And outside
+        STANDALONE the stamps of a replay faster than recorded reach a
+        ``Sync`` in the server's process, which reads them against its
+        own clock: a stamp running more than half the 105 s wrap ahead
+        of it lands a whole wrap early.
+
+        Args:
+            replay_speed: What the caller or the command line gave.
+            residency: The residency being configured.
+            load_from: The run being replayed, if any.
+
+        Returns:
+            The speed.
+
+        Raises:
+            TypeError: If it is not a number.
+            ValueError: If it is negative or not finite, or not 1
+                without ``load_from`` or outside STANDALONE.
+        """
+        speed = check_replay_speed(replay_speed, "replay_speed")
+        if speed == 1.0:
+            return speed
+        if not load_from:
+            raise ValueError(
+                f"replay_speed={replay_speed!r} paces a replay, and "
+                f"nothing is being replayed: load_from is not set. Pass "
+                f"the run with load_from (--load-from), or drop "
+                f"replay_speed (--replay-speed)."
+            )
+        if residency != Constants.Residency.STANDALONE:
+            raise ValueError(
+                f"replay_speed={replay_speed!r} needs standalone "
+                f"residency, and this process is {residency}. A replay "
+                f"faster than recorded is placed by reading its stamps "
+                f"against the replay's own clock, and across a Link "
+                f"they are read against the server's. Replay at speed "
+                f"1, or replay standalone."
+            )
+        return speed
 
     @classmethod
     def reset(cls) -> None:

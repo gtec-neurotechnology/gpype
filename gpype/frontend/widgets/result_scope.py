@@ -9,16 +9,17 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import ioiocore as ioc
 import numpy as np
 
 from ...backend.core._private import assembly
+from ...backend.core._private.controllable import controllable
 from ...backend.core.i_node import INode
 from ...backend.core.i_port import IPort
 from ...common._private import channels
-from ._validation import check_bounds
+from ._validation import as_number, check_bounds
 from .base.widget import Widget, _require_qt_application
 
 #: Default input port identifier
@@ -26,6 +27,15 @@ PORT_IN = ioc.Constants.Defaults.PORT_IN
 
 #: What separates one past value from the next in a history row.
 _HISTORY_SEPARATOR = "  "
+
+
+class _View(NamedTuple):
+    """What the viewer looks at; replaced whole, never changed (D-NODE-21)."""
+
+    #: Digits drawn after the decimal point.
+    decimals: int
+    #: Past values drawn per channel besides the current one.
+    history: int
 
 
 class ResultScope(INode, Widget):
@@ -45,6 +55,9 @@ class ResultScope(INode, Widget):
     An INode and a Widget rather than a Scope or an IONode: a readout
     draws no plot, and a sparse decision stream has no sampling rate,
     which ``IONode.setup`` would refuse.
+
+    Controls: ``decimals`` and ``history``, changed while the pipeline
+    runs.
     """
 
     #: Digits drawn after the decimal point, when the author names none.
@@ -114,6 +127,7 @@ class ResultScope(INode, Widget):
 
         Raises:
             RuntimeError: If no Qt application exists yet.
+            TypeError: If decimals or history is not a number.
             ValueError: If decimals or history is outside its range.
         """
         # **A server draws nothing, and must not import Qt to establish
@@ -142,20 +156,9 @@ class ResultScope(INode, Widget):
         if history is None:
             history = self.DEFAULT_HISTORY
 
-        check_bounds(
-            "decimals",
-            decimals,
-            self.MIN_DECIMALS,
-            self.MAX_DECIMALS,
-        )
-        check_bounds(
-            "history",
-            history,
-            self.MIN_HISTORY,
-            self.MAX_HISTORY,
-        )
-        decimals = int(decimals)
-        history = int(history)
+        # The checks set_control applies too (D-NODE-101).
+        decimals = self._checked_decimals(decimals)
+        history = self._checked_history(history)
 
         # Popped rather than passed alongside **kwargs: a core rebuilt
         # from a stored configuration carries its ports in kwargs, and
@@ -191,6 +194,12 @@ class ResultScope(INode, Widget):
             **kwargs,
         )
 
+        #: The view asked for, by set_control from any thread: one
+        #: immutable value, rebound whole (D-NODE-21). The configuration
+        #: keeps the authored one.
+        self._view = _View(decimals, history)
+        #: The _view last applied to the display, on the GUI thread.
+        self._view_drawn = self._view
         #: Digits drawn after the decimal point.
         self._decimals = decimals
         #: How many past values each row shows besides the current one.
@@ -276,7 +285,7 @@ class ResultScope(INode, Widget):
         return super().setup(data, port_context_in)
 
     def step(self, data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-        """Keep the newest frame, and the tail of it that history shows.
+        """Keep the newest sample, and the ones before it history shows.
 
         Args:
             data: Dictionary containing input data arrays from connected
@@ -304,13 +313,17 @@ class ResultScope(INode, Widget):
         # be reused for the next frame, so a reference kept here would
         # start showing values that have not been drawn yet.
         with self._lock:
-            self._latest = np.array(frame[n - 1, :], dtype=float)
             if self._past is not None:
-                # Only the tail history can show. Appending every sample
-                # of a 250 Hz frame into a deque of maxlen 5 discards
-                # all but the last five anyway.
-                for row in frame[max(0, n - self._history_len) :, :]:
+                # The samples before the newest, oldest first: the
+                # previous newest, then this frame's earlier rows. Only
+                # the tail history can show is copied; the deque's
+                # maxlen discards the rest anyway.
+                if self._latest is not None:
+                    self._past.append(self._latest)
+                start = max(0, n - 1 - self._history_len)
+                for row in frame[start : n - 1, :]:
                     self._past.append(np.array(row, dtype=float))
+            self._latest = np.array(frame[n - 1, :], dtype=float)
             self._new_data = True
 
         return {}
@@ -324,6 +337,10 @@ class ResultScope(INode, Widget):
         pipeline's, so they cannot be built where the stream's shape
         becomes known.
         """
+        # Before the data check: a view set by control is shown on the
+        # next refresh whether or not a frame has arrived.
+        self._apply_view()
+
         if not self._new_data:
             return
 
@@ -424,6 +441,84 @@ class ResultScope(INode, Widget):
             value: A single channel's value.
 
         Returns:
-            The value at the configured precision.
+            The value at the precision drawn.
         """
         return f"{float(value):.{self._decimals}f}"
+
+    @classmethod
+    def _checked_decimals(cls, value) -> int:
+        """``decimals`` as kept, or refused; the constructor's check."""
+        value = as_number("decimals", value)
+        check_bounds("decimals", value, cls.MIN_DECIMALS, cls.MAX_DECIMALS)
+        return int(value)
+
+    @classmethod
+    def _checked_history(cls, value) -> int:
+        """``history`` as kept, or refused; the constructor's check."""
+        value = as_number("history", value)
+        check_bounds("history", value, cls.MIN_HISTORY, cls.MAX_HISTORY)
+        return int(value)
+
+    @controllable
+    def get_control(self) -> dict:
+        """Report the view: what set_control last asked for.
+
+        Callable from any thread, and on a readout built without Qt.
+
+        Returns:
+            ``decimals`` and ``history``.
+        """
+        return self._view._asdict()
+
+    @controllable
+    def set_control(self, arg: dict) -> dict:
+        """Change the precision and the history drawn while the pipeline runs.
+
+        Callable from any thread: the values are checked as the
+        constructor checks them, then the view is replaced in one
+        assignment, and the readout shows it on its next refresh. A
+        shorter history drops the oldest values; a longer one fills as
+        values arrive. The configuration keeps the authored values.
+
+        Args:
+            arg: The whole resulting view; the framework merges before
+                calling, so both keys are present.
+
+        Returns:
+            The view now asked for.
+
+        Raises:
+            TypeError: If a value is not a number.
+            ValueError: If a value is outside its range; nothing is
+                changed then.
+        """
+        self._view = _View(
+            self._checked_decimals(arg["decimals"]),
+            self._checked_history(arg["history"]),
+        )
+        return self.get_control()
+
+    def _apply_view(self) -> None:
+        """Draw the view asked for, if it is not the one drawn. GUI thread."""
+        view = self._view
+        if view is self._view_drawn:
+            return
+        self._view_drawn = view
+        self._decimals = view.decimals
+        if view.history != self._history_len:
+            # Under the lock: step() appends to the history on the
+            # pipeline thread.
+            with self._lock:
+                self._history_len = view.history
+                self._past = (
+                    deque(self._past or (), maxlen=view.history)
+                    if view.history > 0
+                    else None
+                )
+            # A history column exists only for a positive history, so
+            # the rows are built again on the next repaint.
+            self._drawn_labels = None
+        # Repainted even though no frame has arrived: a sparse stream
+        # may send none for a long time.
+        if self._rows is not None:
+            self._new_data = True

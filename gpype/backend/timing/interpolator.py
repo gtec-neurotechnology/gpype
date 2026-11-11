@@ -36,14 +36,14 @@ class Interpolator(IONode):
     input samples of group delay -- some 400 ms at a 5 Hz feature rate.
     Use "hold" for a feature stream, "filter" for a genuine signal.
 
-    Trigger and auxiliary channels are always held, in both methods:
-    filtering a trigger turns a step into a ramp, which can cross a
-    Trigger threshold on a row where nothing happened.
+    Every channel but a signal channel -- trigger, quality, auxiliary --
+    is always held, in both methods: filtering a trigger turns a step
+    into a ramp, which can cross a Trigger threshold on a row where
+    nothing happened.
 
-    A master-timeline index or a quality channel on the input is refused
-    at setup -- both are consumed by Sync, so seeing one means this node
-    sits upstream of Sync, where it must not sit. Only integer-factor
-    upsampling is in scope.
+    A master-timeline index on the input is refused at setup -- Sync
+    consumes it, so seeing one means this node sits upstream of Sync,
+    where it must not sit. Only integer-factor upsampling is in scope.
 
     A marker in the input context moves to the first of the L output
     samples its input sample expands into. A gap covers every output
@@ -96,8 +96,8 @@ class Interpolator(IONode):
                 interpolation (a pure pass-through).
             method: METHOD_HOLD or METHOD_FILTER, applied to signal
                 channels only -- see the class docstring for the
-                trade-off. Trigger and auxiliary channels are always
-                held, regardless of this setting.
+                trade-off. Every other channel is always held,
+                regardless of this setting.
             **kwargs: Additional arguments for parent IONode.
 
         Raises:
@@ -152,16 +152,17 @@ class Interpolator(IONode):
 
         Raises:
             ValueError: If frame_size is not provided in the input
-                context, or if the input carries a master-timeline index
-                or a quality channel.
+                context, or if the input carries a master-timeline index.
         """
         port_context_out = super().setup(data, port_context_in)
         context_in = port_context_in[PORT_IN]
         roles = Constants.ChannelRoles
 
-        # Both refusals below mean the same thing: this node sits
-        # upstream of Sync, where it must not sit, because Sync is what
-        # consumes these two channel kinds (see _private/sync.py).
+        # An index means this node sits upstream of Sync, where it must
+        # not sit, because Sync is what consumes it (see
+        # _private/sync.py). A quality channel proves nothing: Sync
+        # carries every one it does not read beside an index, so a link
+        # quality reaches this node legitimately, and is held.
         if channels.channels_with_role(context_in, roles.INDEX).size:
             raise ValueError(
                 "Interpolator found a master_index channel on its "
@@ -170,13 +171,6 @@ class Interpolator(IONode):
                 "that were never measured, and holding it repeats one "
                 "position across L samples. Place the Interpolator "
                 "after Sync."
-            )
-        if channels.channels_with_role(context_in, roles.QUALITY).size:
-            raise ValueError(
-                "Interpolator found a quality channel on its input. "
-                "Quality is consumed by Sync, so seeing it here means "
-                "this node sits upstream of Sync, where it must not "
-                "sit."
             )
 
         frame_size_in = port_context_out[PORT_OUT][Constants.Keys.FRAME_SIZE]
@@ -332,7 +326,7 @@ class Interpolator(IONode):
             # it is merged back into (frame[-operated.shape[0]:]), which
             # is true for a Decimator shrinking rows but false here,
             # where signal_out already has L times the input's rows.
-            # Every carried (trigger, auxiliary) channel is always held
+            # Every carried (trigger, quality, auxiliary) channel is held
             # here too, regardless of method, so it is repeated the same
             # way rather than merged against the original row count.
             held = np.repeat(block[:, self._split.other], L, axis=0)

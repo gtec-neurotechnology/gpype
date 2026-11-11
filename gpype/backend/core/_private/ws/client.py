@@ -35,15 +35,18 @@ import websockets
 
 # The codec lives at the package root, five levels up: it is a
 # contract with the runtime, not part of the node layer.
-from ....._transport import endpoint_is_secure
+from ....._transport import MAX_MESSAGE_BYTES, endpoint_is_secure
 from ....._wire import (
     decode,
     decode_attest,
     decode_context,
+    decode_control,
     encode,
     encode_attest,
     encode_context,
+    encode_edge,
 )
+from .....common.constants import Constants
 
 log = logging.getLogger(__name__)
 
@@ -407,6 +410,24 @@ class WsClient:
             return
         await ws.send(json.dumps({"command": "auth", "token": token}))
 
+    async def _announce(self, ws) -> None:
+        """Say which edge process this connection belongs to.
+
+        Every connection says it, with the same instance id, so a
+        control for this edge reaches it while any of its Links is
+        connected (D-CORE-134). Only an edge says it.
+
+        Args:
+            ws: The freshly authenticated socket.
+        """
+        from .....common.launch_config import LaunchConfig
+        from ..edge_control import INSTANCE
+
+        config = LaunchConfig.get()
+        if config is None or config.residency != Constants.Residency.EDGE:
+            return
+        await ws.send(encode_edge(config.edge_id, INSTANCE))
+
     async def _connect_loop(self) -> None:
         """Reconnect indefinitely until disconnect() is called."""
 
@@ -414,7 +435,9 @@ class WsClient:
         while not self._stop.is_set():
             try:
                 async with _ws_connect(
-                    self._endpoint, ssl=self._tls_context()
+                    self._endpoint,
+                    ssl=self._tls_context(),
+                    max_size=MAX_MESSAGE_BYTES,
                 ) as ws:
                     self._ws = ws
                     # Before anything else: a broker that requires a
@@ -422,6 +445,7 @@ class WsClient:
                     # has been sent, so it cannot wait until after the
                     # first frame.
                     await self._authenticate(ws)
+                    await self._announce(ws)
                     if self._mode == "receive":
                         await ws.send(
                             json.dumps(
@@ -561,6 +585,12 @@ class WsClient:
         if payload is not None:
             self._attest_inbox.put(payload)
             return
+        request = decode_control(message)
+        if request is not None:
+            from ..edge_control import handle
+
+            handle(request, self._reply)
+            return
         if self._context_callback:
             try:
                 _, context = decode_context(message)
@@ -568,6 +598,23 @@ class WsClient:
                     self._context_callback(context)
             except Exception:
                 pass
+
+    def _reply(self, message: str) -> None:
+        """Send a control's answer on this connection, from any thread.
+
+        Args:
+            message: The ``control_result`` text.
+        """
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._safe_send_text(message), loop
+            )
+        except RuntimeError:
+            # The loop closed: the broker sees the connection gone.
+            pass
 
     async def _safe_send(self, payload: bytes) -> None:
         try:

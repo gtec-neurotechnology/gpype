@@ -10,20 +10,30 @@ from __future__ import annotations
 import threading
 import time
 import weakref
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import ioiocore as ioc
 import numpy as np
 
+from ...backend.core._private.controllable import controllable
 from ...backend.core.i_port import IPort
 from ...common._private import channels
 from ...common.constants import Constants
-from ._validation import check_bounds
+from ._validation import as_number, check_bounds
 from .base.scope import Scope
 from .base.widget import _weak_slot
 
 #: Default input port identifier for time series data
 PORT_IN = ioc.Constants.Defaults.PORT_IN
+
+
+class _View(NamedTuple):
+    """What the viewer looks at; replaced whole, never changed (D-NODE-21)."""
+
+    #: Amplitude scale, in microvolts.
+    amplitude_limit: float
+    #: Time window, in whole seconds.
+    time_window: int
 
 
 #: Built once, on first use. See :func:`_key_press_filter_class`.
@@ -93,7 +103,9 @@ class Markers(dict):
 
     Args:
         color: Hex color code or color name for marker visualization.
-        label: Text label for marker identification.
+        label: Text drawn above the marker's line, at every marker. An
+            empty label draws the line alone, for markers too frequent
+            to label.
         channel: Channel index where marker should be displayed.
         value: Trigger value that activates the marker.
     """
@@ -112,6 +124,9 @@ class TimeSeriesScope(Scope):
 
     Displays continuous time-series data from BCI pipelines with configurable
     time windows, amplitude scaling, channel hiding, and event markers.
+
+    Controls: ``amplitude_limit`` and ``time_window``, the values its
+    control bar steps, changed while the pipeline runs.
     """
 
     #: Default display window duration in seconds
@@ -246,8 +261,9 @@ class TimeSeriesScope(Scope):
             **kwargs: Additional arguments passed to parent Scope class.
 
         Raises:
-            ValueError: If time_window is not longer than 1 second and
-                shorter than 240.
+            TypeError: If time_window or amplitude_limit is not a number.
+            ValueError: If time_window, rounded to whole seconds, is not
+                longer than 1 second and shorter than 240.
             ValueError: If amplitude_limit is outside reasonable range.
         """
         # Set default values if not provided
@@ -257,22 +273,9 @@ class TimeSeriesScope(Scope):
         if amplitude_limit is None:
             amplitude_limit = self.DEFAULT_AMPLITUDE_LIMIT
 
-        check_bounds(
-            "time_window",
-            time_window,
-            self.MIN_TIME_WINDOW,
-            self.MAX_TIME_WINDOW,
-            unit="s",
-            inclusive=False,
-        )
-        time_window = round(time_window)
-        check_bounds(
-            "amplitude_limit",
-            amplitude_limit,
-            self.MIN_AMPLITUDE_LIMIT,
-            self.MAX_AMPLITUDE_LIMIT,
-            unit="uV",
-        )
+        # The checks set_control applies too (D-NODE-101).
+        time_window = self._checked_time_window(time_window)
+        amplitude_limit = self._checked_amplitude_limit(amplitude_limit)
 
         # Initialize marker and hidden channel lists
         if markers is None:
@@ -310,8 +313,14 @@ class TimeSeriesScope(Scope):
         # by construction -- "Configuration object is read-only. To store
         # user data, use contexts." -- and that is the right split: a
         # document should round-trip the pipeline that was authored, not
-        # a scale somebody nudged mid-recording. Everything that draws
-        # reads these two, so there is still one source per value.
+        # a scale somebody nudged mid-recording.
+        #: The view asked for, by the control bar or by set_control from
+        #: any thread: one immutable value, rebound whole (D-NODE-21).
+        self._view = _View(amplitude_limit, time_window)
+        #: The _view last applied to the display, on the GUI thread.
+        self._view_drawn = self._view
+        # Everything that draws reads these two, set from _view on the
+        # GUI thread.
         #: Amplitude scale currently drawn, in microvolts.
         self._amplitude_limit = amplitude_limit
         #: Time window currently drawn, in seconds.
@@ -326,6 +335,8 @@ class TimeSeriesScope(Scope):
         self._amplitude_label = None
         #: Readout beside the time-window buttons, built with them.
         self._time_window_label = None
+        #: The control bar, once built; None while it is not.
+        self._control_bar = None
 
         # Continuity across a time-window change
         #: Samples written before the current buffer, banked whenever the
@@ -454,16 +465,14 @@ class TimeSeriesScope(Scope):
         if frame_size is None:
             raise ValueError("frame size must be provided.")
 
-        # Calculate buffer dimensions based on time window and sampling
-        # rate. Taken from config rather than from the window currently
-        # drawn, because the buffer geometry allocated here is cut to
-        # it: a fresh run re-applies what the document asked for. The
-        # amplitude scale is deliberately not treated the same way --
-        # it allocates nothing, so there is nothing to reconcile, and
-        # it stays where the viewer left it.
-        time_window = self.config[self.Configuration.Keys.TIME_WINDOW]
+        # The buffers are cut to the time window asked for now, not to
+        # the configured one: the configuration is where the view
+        # started, and a window set by the bar or by set_control stays
+        # across a restart, as the amplitude scale always did
+        # (D-NODE-101). The control bar's readout already shows it, so
+        # no label is touched here, off the GUI thread.
+        time_window = self._view.time_window
         self._time_window = time_window
-        self._refresh_time_window_label()
         self._max_points = int(round(time_window * sampling_rate))
         self._t_vec = np.arange(0, self._max_points) / sampling_rate
 
@@ -521,6 +530,10 @@ class TimeSeriesScope(Scope):
         import pyqtgraph as pg
         from PySide6 import QtWidgets
         from PySide6.QtGui import QColor, QFont
+
+        # Before the data check: a view set by control is shown on the
+        # next refresh whether or not a frame has arrived.
+        self._apply_view()
 
         if not self._new_data:
             return
@@ -762,6 +775,110 @@ class TimeSeriesScope(Scope):
         scene = self._plot_item.scene()
         scene.invalidate(layers=QtWidgets.QGraphicsScene.AllLayers)
 
+    @classmethod
+    def _checked_amplitude_limit(cls, value):
+        """``amplitude_limit`` as kept, or refused; the constructor's check."""
+        value = as_number("amplitude_limit", value)
+        check_bounds(
+            "amplitude_limit",
+            value,
+            cls.MIN_AMPLITUDE_LIMIT,
+            cls.MAX_AMPLITUDE_LIMIT,
+            unit="uV",
+        )
+        return value
+
+    @classmethod
+    def _checked_time_window(cls, value) -> int:
+        """``time_window`` as kept, whole seconds, or refused.
+
+        Rounded before the range check, so that what is kept lies
+        inside the exclusive range: 1.4 once passed and was kept as 1,
+        which set_control, handed the whole state, would then refuse.
+        """
+        value = round(as_number("time_window", value))
+        check_bounds(
+            "time_window",
+            value,
+            cls.MIN_TIME_WINDOW,
+            cls.MAX_TIME_WINDOW,
+            unit="s",
+            inclusive=False,
+        )
+        return value
+
+    @controllable
+    def get_control(self) -> dict:
+        """Report the view: what the bar or set_control last asked for.
+
+        Callable from any thread, and on a scope built without Qt.
+
+        Returns:
+            ``amplitude_limit`` in microvolts and ``time_window`` in
+            seconds.
+        """
+        return self._view._asdict()
+
+    @controllable
+    def set_control(self, arg: dict) -> dict:
+        """Change the view while the pipeline runs.
+
+        Callable from any thread: the values are checked as the
+        constructor checks them, then the view is replaced in one
+        assignment, and the display, its axis and the control bar show
+        it on their next refresh. A new time window re-cuts the sweep,
+        as the bar's buttons do. The configuration keeps the authored
+        values.
+
+        Args:
+            arg: The whole resulting view; the framework merges before
+                calling, so both keys are present.
+
+        Returns:
+            The view now asked for.
+
+        Raises:
+            TypeError: If a value is not a number.
+            ValueError: If a value is outside its range; nothing is
+                changed then.
+        """
+        self._view = _View(
+            self._checked_amplitude_limit(arg["amplitude_limit"]),
+            self._checked_time_window(arg["time_window"]),
+        )
+        return self.get_control()
+
+    def _apply_view(self) -> None:
+        """Draw the view asked for, if it is not the one drawn.
+
+        On the GUI thread only: the timer's refresh, or a bar button.
+        """
+        view = self._view
+        if view is self._view_drawn:
+            return
+        self._view_drawn = view
+        drawn = self._curves is not None
+        if view.amplitude_limit != self._amplitude_limit:
+            self._amplitude_limit = view.amplitude_limit
+            self._refresh_axis_labels()
+        if view.time_window != self._time_window:
+            # None forces the tick labels to be rebuilt on the next
+            # frame, which they otherwise would not be until the second
+            # changed.
+            self._last_second = None
+            if self._rate_label is not None:
+                self._rate_label.setPos(view.time_window, self._channel_count)
+            self._resize_buffers(view.time_window)
+        # Both, always: setup may have cut the buffers to this view
+        # before the GUI thread got here.
+        self._refresh_amplitude_label()
+        self._refresh_time_window_label()
+        # Redraw even though no frame has arrived: what is on screen is
+        # drawn to the old view. Not before the first frame, which has
+        # nothing to redraw and would find no stream to draw.
+        if drawn:
+            self._new_data = True
+
     def _refresh_axis_labels(self) -> None:
         """Restate the axis labels for the amplitude currently drawn.
 
@@ -787,18 +904,24 @@ class TimeSeriesScope(Scope):
             self._time_window_label.setText(f"{self._time_window:g} s")
 
     @staticmethod
-    def _add_step_buttons(layout, on_decrease, on_increase) -> None:
+    def _add_step_buttons(layout, on_decrease, on_increase, name) -> None:
         """Append a -/+ button pair to a control bar.
 
         Args:
             layout: Layout to append the buttons to.
             on_decrease: Handler for the "-" button.
             on_increase: Handler for the "+" button.
+            name: Object name prefix: the buttons are named
+                ``<name>DecreaseButton`` and ``<name>IncreaseButton``.
         """
         from PySide6.QtWidgets import QPushButton
 
-        for text, handler in (("-", on_decrease), ("+", on_increase)):
+        for text, handler, suffix in (
+            ("-", on_decrease, "DecreaseButton"),
+            ("+", on_increase, "IncreaseButton"),
+        ):
             button = QPushButton(text)
+            button.setObjectName(name + suffix)
             button.setFixedSize(24, 24)
             # Read by the dark style sheet: at this size its side
             # padding would leave no room for the glyph, and the
@@ -815,56 +938,78 @@ class TimeSeriesScope(Scope):
         was added to -- so the bar needs no walk down the widget tree to
         find its place.
 
-        Called from :meth:`_update`, which is the GUI thread, once.
+        Every widget a host binds to is named: a .ui file saved from this
+        tree is how a C++ host takes over the same bar, and it finds the
+        readouts and buttons by object name.
+
+        Called from :meth:`_update`, which is the GUI thread, once. A tool
+        saving the tree as a .ui file before any frame has arrived calls
+        it itself, since until then the bar does not exist. A second call
+        does nothing: two bars would carry the same object names.
         """
         from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QWidget
 
+        if self._control_bar is not None:
+            return
         if not (
             self._show_amplitude_control or self._show_time_window_control
         ):
             return
 
         container = QWidget()
+        container.setObjectName("controlBar")
         layout = QHBoxLayout(container)
         layout.setContentsMargins(8, 3, 8, 3)
         layout.setSpacing(6)
 
+        def label(text, name):
+            widget = QLabel(text)
+            widget.setObjectName(name)
+            layout.addWidget(widget)
+            return widget
+
         if self._show_amplitude_control:
-            layout.addWidget(QLabel("Amplitude"))
-            self._amplitude_label = QLabel()
-            layout.addWidget(self._amplitude_label)
+            label("Amplitude", "amplitudeCaption")
+            self._amplitude_label = label("", "amplitudeLabel")
             self._add_step_buttons(
-                layout, self._decrease_amplitude, self._increase_amplitude
+                layout,
+                self._decrease_amplitude,
+                self._increase_amplitude,
+                "amplitude",
             )
             self._refresh_amplitude_label()
 
         if self._show_amplitude_control and self._show_time_window_control:
             separator = QFrame()
+            separator.setObjectName("controlSeparator")
             separator.setFrameShape(QFrame.Shape.VLine)
             separator.setFrameShadow(QFrame.Shadow.Sunken)
             layout.addWidget(separator)
 
         if self._show_time_window_control:
-            layout.addWidget(QLabel("Time Window"))
-            self._time_window_label = QLabel()
-            layout.addWidget(self._time_window_label)
+            label("Time Window", "timeWindowCaption")
+            self._time_window_label = label("", "timeWindowLabel")
             self._add_step_buttons(
                 layout,
                 self._decrease_time_window,
                 self._increase_time_window,
+                "timeWindow",
             )
             self._refresh_time_window_label()
 
         layout.addStretch()
         self._layout.insertWidget(0, container)
+        self._control_bar = container
 
     def _increase_amplitude(self) -> None:
         """Step the amplitude scale up, within the declared range."""
-        self._set_amplitude_limit(self._amplitude_limit + self.AMPLITUDE_STEP)
+        step = self.AMPLITUDE_STEP
+        self._set_amplitude_limit(self._view.amplitude_limit + step)
 
     def _decrease_amplitude(self) -> None:
         """Step the amplitude scale down, within the declared range."""
-        self._set_amplitude_limit(self._amplitude_limit - self.AMPLITUDE_STEP)
+        step = self.AMPLITUDE_STEP
+        self._set_amplitude_limit(self._view.amplitude_limit - step)
 
     def _set_amplitude_limit(self, amplitude_limit) -> None:
         """Draw at a new amplitude scale, clamped to the declared range.
@@ -874,6 +1019,9 @@ class TimeSeriesScope(Scope):
         step above zero and had no upper bound at all, so a few clicks
         took the display to a scale the constructor would have refused.
 
+        The bar's route to the view set_control takes, applied at once:
+        it runs on the GUI thread, and get_control then reports it.
+
         Args:
             amplitude_limit: Requested scale, in microvolts.
         """
@@ -881,22 +1029,20 @@ class TimeSeriesScope(Scope):
             self.MAX_AMPLITUDE_LIMIT,
             max(self.MIN_AMPLITUDE_LIMIT, amplitude_limit),
         )
-        if amplitude_limit == self._amplitude_limit:
+        if amplitude_limit == self._view.amplitude_limit:
             return
-        self._amplitude_limit = amplitude_limit
-        self._refresh_amplitude_label()
-        self._refresh_axis_labels()
-        # Redraw even though no frame has arrived: the scale changed, so
-        # what is on screen is now drawn to the wrong one.
-        self._new_data = True
+        self._view = self._view._replace(amplitude_limit=amplitude_limit)
+        self._apply_view()
 
     def _increase_time_window(self) -> None:
         """Step the time window up, within the declared range."""
-        self._set_time_window(self._time_window + self.TIME_WINDOW_STEP)
+        step = self.TIME_WINDOW_STEP
+        self._set_time_window(self._view.time_window + step)
 
     def _decrease_time_window(self) -> None:
         """Step the time window down, within the declared range."""
-        self._set_time_window(self._time_window - self.TIME_WINDOW_STEP)
+        step = self.TIME_WINDOW_STEP
+        self._set_time_window(self._view.time_window - step)
 
     def _set_time_window(self, time_window) -> None:
         """Draw a new time window, re-cutting the sweep buffers.
@@ -904,7 +1050,7 @@ class TimeSeriesScope(Scope):
         MIN_TIME_WINDOW and MAX_TIME_WINDOW are *exclusive* -- the
         constructor rejects a window sitting on either -- so a step is
         clamped to the first whole second inside them rather than to the
-        bound itself.
+        bound itself. Applied at once, as _set_amplitude_limit is.
 
         Args:
             time_window: Requested window length, in seconds.
@@ -913,23 +1059,16 @@ class TimeSeriesScope(Scope):
             self.MAX_TIME_WINDOW - 1,
             max(self.MIN_TIME_WINDOW + 1, time_window),
         )
-        if time_window == self._time_window:
+        if time_window == self._view.time_window:
             return
-        self._time_window = time_window
-        self._refresh_time_window_label()
-        # None forces the tick labels to be rebuilt on the next frame,
-        # which they otherwise would not be until the second changed.
-        self._last_second = None
-        if self._rate_label is not None:
-            self._rate_label.setPos(time_window, self._channel_count)
-        self._resize_buffers()
-        self._new_data = True
+        self._view = self._view._replace(time_window=time_window)
+        self._apply_view()
 
-    def _resize_buffers(self) -> None:
-        """Re-cut the sweep buffers for the time window now drawn.
+    def _resize_buffers(self, time_window: int) -> None:
+        """Re-cut the sweep buffers for a new time window.
 
-        Nothing to do before setup: the buffers do not exist yet, and
-        setup sizes them from the window this leaves behind.
+        Before setup only the window is recorded: the buffers do not
+        exist yet, and setup sizes them from the view.
 
         The write index restarts, so the elapsed-sample count is banked
         first. That is what lets the time axis keep counting up across
@@ -939,12 +1078,16 @@ class TimeSeriesScope(Scope):
 
         The whole reallocation is held under the lock, because step()
         writes into these very attributes from the pipeline thread.
+
+        Args:
+            time_window: The new window, in seconds.
         """
+        self._time_window = time_window
         if self._data_buffer is None:
             return
         with self._lock:
             self._elapsed_samples += self._sample_index
-            max_points = int(round(self._time_window * self._sampling_rate))
+            max_points = int(round(time_window * self._sampling_rate))
             channel_count = self._data_buffer.shape[1]
             self._data_buffer = np.zeros((max_points, channel_count))
             self._display_buffer = np.zeros((max_points, self._channel_count))

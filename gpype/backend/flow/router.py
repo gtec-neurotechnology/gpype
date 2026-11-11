@@ -79,14 +79,21 @@ class Router(IONode):
             **kwargs: Additional configuration parameters passed to IONode.
 
         Raises:
-            ValueError: If input_channels or output_channels is empty, or
-                an entry is not a channel index.
+            ValueError: If input_channels or output_channels is empty,
+                or selects no channel for one of its ports, or an entry
+                is not a channel index.
         """
         # Set default input channels to all channels on default port
         if input_channels is None:
             input_channels = dict(Router.DEFAULT_INPUT_CHANNELS)
+        # An input port selecting nothing contributes nothing, as it
+        # always has; only an output port must select a channel.
         input_channels = Router._port_map(
-            input_channels, "input_channels", Constants.Defaults.PORT_IN, "in"
+            input_channels,
+            "input_channels",
+            Constants.Defaults.PORT_IN,
+            "in",
+            empty_ports=True,
         )
 
         # Create input port configurations
@@ -136,7 +143,9 @@ class Router(IONode):
         )
 
     @staticmethod
-    def _port_map(value, name: str, port: str, prefix: str) -> dict:
+    def _port_map(
+        value, name: str, port: str, prefix: str, empty_ports: bool = False
+    ) -> dict:
         """Return a channel specification as port name to index list.
 
         Every selection becomes a list of plain ints here, before it
@@ -149,34 +158,54 @@ class Router(IONode):
             name: Parameter name, for the error message.
             port: Port name for a single selection.
             prefix: Port name prefix for several, numbered from 1.
+            empty_ports: Whether one port may select nothing.
 
         Returns:
             One selection per port.
 
         Raises:
-            ValueError: If the specification is empty, or an entry is
-                not a channel index.
+            ValueError: If the specification is empty, one port's
+                selection is empty and *empty_ports* is False, or an
+                entry is not a channel index.
         """
         if isinstance(value, dict):
-            return {
+            if len(value) == 0:
+                raise ValueError(f"{name} must not be empty.")
+            ports = {
                 key: channels.as_selection(sel, f"{name}[{key!r}]")
                 for key, sel in value.items()
             }
-        if isinstance(value, (str, bytes)) or not np.iterable(value):
+        else:
+            if isinstance(value, (str, bytes)) or not np.iterable(value):
+                raise ValueError(
+                    f"{name} must be a list or a dict, got {value!r}."
+                )
+            value = list(value)
+            if len(value) == 0:
+                raise ValueError(f"{name} must not be empty.")
+            # One selection, or one per port.
+            first = value[0]
+            if isinstance(first, (str, bytes)) or not np.iterable(first):
+                value = [value]
+            selections = [channels.as_selection(sel, name) for sel in value]
+            if len(selections) == 1:
+                ports = {port: selections[0]}
+            else:
+                ports = {
+                    f"{prefix}{i + 1}": sel for i, sel in enumerate(selections)
+                }
+        # Per output port as well as for the whole parameter. An output
+        # port selecting nothing passed every later check, and the first
+        # step() asked the first of no inputs for the frame size:
+        # StopIteration, which stopped the run (D-NODE-95).
+        empty = [key for key, sel in ports.items() if len(sel) == 0]
+        if empty and not empty_ports:
             raise ValueError(
-                f"{name} must be a list or a dict, got {value!r}."
+                f"{name} must not be empty for any port; "
+                f"{', '.join(repr(key) for key in empty)} selects no "
+                f"channel."
             )
-        value = list(value)
-        if len(value) == 0:
-            raise ValueError(f"{name} must not be empty.")
-        # One selection, or one per port.
-        first = value[0]
-        if isinstance(first, (str, bytes)) or not np.iterable(first):
-            value = [value]
-        selections = [channels.as_selection(sel, name) for sel in value]
-        if len(selections) == 1:
-            return {port: selections[0]}
-        return {f"{prefix}{i + 1}": sel for i, sel in enumerate(selections)}
+        return ports
 
     def setup(
         self, data: dict[str, np.ndarray], port_context_in: dict[str, dict]
@@ -389,6 +418,7 @@ class Router(IONode):
             roles: list[str] = []
             labels: list = []
             units: list = []
+            types: list = []
             systems = set()
             any_labelled = False
             any_units = False
@@ -406,6 +436,13 @@ class Router(IONode):
                         units.extend(src_units[c] for c in ch_in)
                     else:
                         units.extend(None for _ in ch_in)
+                    # A type per channel, by the same rule: None, from
+                    # an input declaring none, counts as EEG.
+                    src_types = channels.types_of(src)
+                    types.extend(
+                        None if src_types is None else src_types[c]
+                        for c in ch_in
+                    )
                     if channels.has_labels(src):
                         any_labelled = True
                         src_labels = channels.labels_of(src)
@@ -433,6 +470,7 @@ class Router(IONode):
                     roles,
                     labels if any_labelled and labels else None,
                     system if any_labelled else None,
+                    types if any(types) else None,
                 )
             )
             if any_units:

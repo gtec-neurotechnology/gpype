@@ -13,6 +13,8 @@ from ..core.io_node import IONode
 PORT_IN = Constants.Defaults.PORT_IN
 #: Default output port identifier
 PORT_OUT = Constants.Defaults.PORT_OUT
+#: Context key for what each signal channel measures
+_TYPES = Constants.Keys.CHANNEL_TYPES
 
 
 class ChannelLabeler(IONode):
@@ -27,6 +29,10 @@ class ChannelLabeler(IONode):
     than what it is. Marking the extra channels an amplifier appends --
     a digital input as a trigger, an accelerometer as auxiliary, a link
     quality as quality -- is what stops a filter from smearing them.
+
+    And types, which say what a signal channel measures: an ECG or EMG
+    electrode marked as such is left out of OSCAR and a common average,
+    which act on EEG. A signal channel without a type counts as EEG.
 
     And it carries units: the other route a stream's physical unit
     reaches the context by, beside an amplifier source declaring its
@@ -62,6 +68,8 @@ class ChannelLabeler(IONode):
             SYSTEM = "system"
             #: Physical unit, one per channel
             UNITS = "units"
+            #: What each signal channel measures, one per channel
+            TYPES = "types"
 
     def __init__(
         self,
@@ -69,6 +77,7 @@ class ChannelLabeler(IONode):
         roles: Optional[list] = None,
         montage: Optional[Montage] = None,
         units: Optional[list] = None,
+        types: Optional[list] = None,
         **kwargs,
     ):
         """Initialize the channel labeler.
@@ -82,11 +91,16 @@ class ChannelLabeler(IONode):
             units: One physical unit per channel, e.g. ``["uV", "uV"]``;
                 None for a channel with none. Overrides whatever the
                 input already declared, rather than only filling a gap.
+            types: One type per channel, from Constants.ChannelTypes,
+                e.g. ``["eeg", "eeg", "ecg", None]``; None for a
+                non-signal channel. Overrides the input's types.
             **kwargs: Additional arguments for the parent IONode.
 
         Raises:
             ValueError: If both a montage and labels are given, if any
-                list is empty, or if a role is not a known role.
+                list is empty, if a role or a type is not a known one,
+                or if a type is given for a channel whose role is not
+                signal.
         """
         if montage is not None:
             if labels is not None:
@@ -121,8 +135,35 @@ class ChannelLabeler(IONode):
             if not units:
                 raise ValueError("units must not be empty.")
             kwargs.setdefault(self.Configuration.OptionalKeys.UNITS, units)
+        if types is not None:
+            types = channels.check_types(types)
+            if roles is not None:
+                self._check_typed_roles(types, roles)
+            kwargs.setdefault(self.Configuration.OptionalKeys.TYPES, types)
 
         super().__init__(**kwargs)
+
+    @staticmethod
+    def _check_typed_roles(types: list, roles: list) -> None:
+        """Refuse a type on a channel whose role is not signal.
+
+        Args:
+            types: One type per channel, or None.
+            roles: One role per channel.
+
+        Raises:
+            ValueError: If a typed channel is not a signal channel.
+        """
+        misplaced = [
+            f"channel {index} ({role})"
+            for index, (kind, role) in enumerate(zip(types, roles))
+            if kind is not None and role != Constants.ChannelRoles.SIGNAL
+        ]
+        if misplaced:
+            raise ValueError(
+                f"A type says what a signal channel measures; "
+                f"{', '.join(misplaced)} is not one. Give it None."
+            )
 
     def setup(
         self, data: dict[str, np.ndarray], port_context_in: dict[str, dict]
@@ -143,15 +184,18 @@ class ChannelLabeler(IONode):
         port_context_out = super().setup(data, port_context_in)
         opt = self.Configuration.OptionalKeys
 
-        count = channels.channel_count(port_context_in[PORT_IN])
+        context = port_context_in[PORT_IN]
+        count = channels.channel_count(context)
         labels = self.config.get(opt.LABELS)
         roles = self.config.get(opt.ROLES)
         units = self.config.get(opt.UNITS)
+        types = self.config.get(opt.TYPES)
 
         for name, value in (
             ("labels", labels),
             ("roles", roles),
             ("units", units),
+            ("types", types),
         ):
             if value is not None and len(value) != count:
                 raise ValueError(
@@ -160,13 +204,22 @@ class ChannelLabeler(IONode):
                 )
 
         if roles is None:
-            roles = channels.roles_of(port_context_in[PORT_IN])
+            roles = channels.roles_of(context)
+        if types is not None:
+            self._check_typed_roles(types, roles)
+        else:
+            # The input's, rebuilt against the roles given here, so a
+            # channel made a trigger loses the type it had as a signal.
+            types = channels.types_of(context)
+            if types is None and context.get(_TYPES) is not None:
+                port_context_out[PORT_OUT][_TYPES] = None
 
         port_context_out[PORT_OUT].update(
             channels.describe(
                 list(roles),
                 list(labels) if labels else None,
                 self.config.get(opt.SYSTEM),
+                list(types) if types is not None else None,
             )
         )
         if units is not None:

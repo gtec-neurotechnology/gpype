@@ -178,15 +178,22 @@ class Scope(INode, Widget):
             # guard in Widget.__init__ was too late to be reached.
             _require_qt_application(type(self).__name__)
 
+            # Object names, here and on the plot below, are for a .ui file
+            # saved from this tree: a C++ host loads it and finds each
+            # widget by name. The top-level one is the form's class name
+            # in that file, so it is the scope's class name.
+            root = QWidget()
+            root.setObjectName(type(self).__name__)
             Widget.__init__(
                 self,
-                widget=QWidget(),
+                widget=root,
                 name=caption,
                 refresh_rate=refresh_rate,
             )
 
             # Create the main plot widget
             widget = pg.PlotWidget()
+            widget.setObjectName("plotWidget")
 
             # Determine line color from system theme if not specified
             if line_color is None:

@@ -9,7 +9,7 @@ if __name__ == "__main__":
 
     # Opens the device here, through the GDS service. The rate must be
     # one the connected g.HIamp lists; anything else is refused
-    source = gp.GHIamp(sampling_rate=1200, channel_count=8)
+    source = gp.GHIamp(sampling_rate=1200, channel_selection=range(8))
 
     # 1-30 Hz keeps the brain rhythms and drops the drift below and the
     # muscle activity above; two notches cover either mains standard

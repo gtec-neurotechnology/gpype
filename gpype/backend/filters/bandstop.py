@@ -30,6 +30,7 @@ class Bandstop(Butterworth):
         f_hi: float,
         order: int = None,
         phase: str = None,
+        bypass: bool = False,
         **kwargs,
     ):
         """Initialize the bandstop filter with cutoff frequencies.
@@ -43,6 +44,9 @@ class Bandstop(Butterworth):
                 forwards and backwards, leaving no group delay --
                 which needs the whole recording, so it runs in a
                 batch pipeline and is refused in a realtime one.
+            bypass: Pass the input through unfiltered, until the
+                control ``bypass`` changes it. A change lasts across
+                a restart, as every control's does.
             **kwargs: Additional arguments passed to parent Butterworth class.
 
         Raises:
@@ -76,5 +80,6 @@ class Bandstop(Butterworth):
             btype=btype,
             order=order,
             phase=phase,
+            bypass=bypass,
             **kwargs,
         )

@@ -4,6 +4,7 @@ import atexit
 import queue
 import threading
 import time
+import types
 from collections import deque
 from typing import List, Optional
 
@@ -14,10 +15,14 @@ from ...common.constants import Constants
 from ...common.montage import Montage
 from ..core._private.timeline import MasterPriority
 from ..core.o_port import OPort
+from .base import favourite
 from .base.amplifier_source import (
     AmplifierSource,
     apply_channel_units,
     as_whole_number,
+    channel_selection_of,
+    channel_types_of,
+    check_channel_types,
 )
 
 #: Default output port identifier
@@ -29,10 +34,11 @@ PORT_IN = Constants.Defaults.PORT_IN
 #: reports every peripheral in range, so the discovery list has to be
 #: filtered before a device is opened.
 #:
-#: All of equal standing: a gCore (``SE-``) is preferred over an unrelated
-#: peripheral exactly as a Core-8 (``U8-``) is, and among several g.tec
-#: units the first the scan lists is opened. ``SE-`` was missing, so a
-#: gCore was opened only when nothing else answered the scan.
+#: All of equal standing: a gCore (``SE-``) counts exactly as a Core-8
+#: (``U8-``) does, and an unrelated peripheral not at all. Among several
+#: g.tec units none is preferred: the favourite is opened, else the only
+#: one, else none. ``SE-`` was missing, so a gCore was opened only when
+#: nothing else answered the scan.
 #:
 #: ``UN-`` is not here: it is a Unicorn Hybrid Black, which is
 #: `HybridBlack`'s device, not a member of this family. It advertises over
@@ -42,7 +48,7 @@ PORT_IN = Constants.Defaults.PORT_IN
 GTEC_NAME_PREFIXES = ("U8-", "U4-", "SE-")
 
 #: Name prefix of a Unicorn Hybrid Black. Never taken without a serial,
-#: not even as the fallback when no family name answered.
+#: not even as this kind's remembered favourite.
 UNICORN_NAME_PREFIX = "UN-"
 
 # Sampling rates a gCore amplifier can be configured to, and the channel
@@ -150,12 +156,18 @@ def _ble_shutdown_at_exit() -> None:  # pragma: no cover - exit hook
 
 
 class BCICore(AmplifierSource):
-    """BCI Core amplifier for wireless EEG acquisition.
+    """g.tec BCI Core amplifiers, wireless EEG over Bluetooth Low Energy.
 
-    Interface to the g.tec BCI Core family of wireless EEG amplifiers
-    over BLE. By default it acquires every EEG channel the amplifier
-    reports at 250 Hz; ``channel_count``, ``channels`` and
-    ``sampling_rate`` narrow, reorder or redeclare that.
+    One node for the family. A BCI Core-8 or BCI Core-4 acquires 8 or 4
+    EEG channels at a fixed 250 Hz. A gCore runs at 250, 500 or 1000 Hz,
+    where the rate sets 16, 8 or 4 channels, and acquires up to eight of
+    them: by default the first eight, or all of a mode with fewer. The
+    device numbers its samples, so a dropout is detected and reported.
+    Like every amplifier node it stamps each block with the time it
+    reached this computer, attests the device as genuine g.tec hardware,
+    and offers OSCAR artifact removal (``enable_oscar``), a choice of
+    channels (``channel_selection``) and channel types for electrodes
+    that measure something other than EEG (``channel_types``).
 
     The node is named for the family, not for one member of it. It was
     ``BCICore8``, which read as the name of the 8-channel product --
@@ -166,6 +178,9 @@ class BCICore(AmplifierSource):
     DeprecationWarning; see ``bci_core8.py``.
     """
 
+    #: See AmplifierSource.FAVOURITE_KIND. ``BCICore8`` shares it.
+    FAVOURITE_KIND = "BCICore"
+
     #: Bluetooth scanning timeout in seconds
     SCANNING_TIMEOUT_S = 6
     #: Default sampling rate in Hz, for an amplifier not told otherwise.
@@ -175,6 +190,8 @@ class BCICore(AmplifierSource):
     SAMPLING_RATE = 250
     #: Maximum number of supported EEG channels
     MAX_NUM_CHANNELS = 8
+    # In seconds, not samples. It was 250 samples: one second at 250 Hz,
+    # a quarter of one at 1000, where one gCore payload is 40 samples.
     #: Capacity of the hand-off queue between the BLE callback thread and
     #: the worker that drives the pipeline, in seconds of signal.
     #:
@@ -183,12 +200,9 @@ class BCICore(AmplifierSource):
     #: empty and adds no latency. It only needs to absorb scheduling
     #: slack between the two threads, and one second of room makes
     #: overflow a symptom of something genuinely wrong rather than a
-    #: tuning question.
-    #:
-    #: In seconds, not samples. It was 250 samples: one second at 250 Hz,
-    #: a quarter of one at 1000, where one gCore payload is 40 samples.
-    #: Converted at start(), after the connect, since a rate left
-    #: undeclared is only known once the device has answered.
+    #: tuning question. Converted to frames at start(), after the
+    #: connect, since a rate left undeclared is only known once the
+    #: device has answered.
     QUEUE_CAPACITY_S = 1.0
     # Scans before discovery gives up, and opens before an open does.
     #
@@ -228,17 +242,16 @@ class BCICore(AmplifierSource):
     INSTANT_FAILURE_S = 0.25
     #: Minimum seconds between repeated packet-loss warnings
     LOSS_LOG_INTERVAL_S = 10.0
+    # In seconds, because a payload is a span of time, not a fixed
+    # count: a legacy payload is four samples, 16 ms at 250 Hz; a gCore
+    # event packet (firmware 0.2.1.1 on) covers one 10 ms connection
+    # event in every mode, and its sized predecessor 40 ms. It was 25
+    # samples, which is this at 250 Hz and made every single lost
+    # payload a warning at 1000.
     #: Signal lost in one dropout, in seconds, above which it is reported
     #: as a warning rather than a note. 100 ms is well clear of the
     #: single-payload dropouts an ordinary link produces, and short
     #: enough that anything above it is worth an operator's attention.
-    #:
-    #: In seconds, because a payload is a span of time, not a fixed
-    #: count: a legacy payload is four samples, 16 ms at 250 Hz; a gCore
-    #: event packet (firmware 0.2.1.1 on) covers one 10 ms connection
-    #: event in every mode, and its sized predecessor 40 ms. It was 25
-    #: samples, which is this at 250 Hz and made every single lost
-    #: payload a warning at 1000.
     LOSS_WARN_S = 0.1
     #: Dropouts within LOSS_WARN_WINDOW_S above which the link is
     #: reported as degrading, however small each one is on its own.
@@ -415,12 +428,14 @@ class BCICore(AmplifierSource):
     def __init__(
         self,
         serial: Optional[str] = None,
-        channel_count: Optional[int] = None,
+        channel_selection: Optional[list] = None,
         frame_size: Optional[int] = None,
         montage: Optional[Montage] = None,
         sampling_rate: Optional[int] = None,
         enable_oscar: bool = False,
         edge_id: Optional[str] = None,
+        channel_types: Optional[dict] = None,
+        channel_count: Optional[int] = None,
         **kwargs,
     ):
         """Initialize BCI Core-8 amplifier source.
@@ -431,10 +446,14 @@ class BCICore(AmplifierSource):
         and no placeholder samples are ever produced.
 
         Args:
-            serial: Serial number of target device. Uses first discovered
-                if None.
-            channel_count: Number of EEG channels (1-8). Defaults to 8,
-                or to the size of the montage if one is given.
+            serial: Serial number of target device. If None, the unit
+                opened last time where it is heard, else the only
+                one heard; several are refused as ambiguous.
+            channel_selection: EEG channels to acquire, 0-based and
+                ascending, at most eight. Defaults to the channels the
+                device has, up to eight -- the first eight of sixteen
+                at 250 Hz on a gCore device -- or to the first ones
+                the montage names, if one is given.
             frame_size: Samples per processing frame.
             montage: Electrode labels for the EEG channels. Names the
                 channels for downstream nodes, files and streams.
@@ -462,11 +481,10 @@ class BCICore(AmplifierSource):
                 own 1-channel mode is not offered either: it runs below
                 the rate it reports; see :data:`GCORE_MODES`.
 
-                ``channel_count`` need not be given with a rate: it
-                follows from the mode. Give it only to take *fewer*
-                channels than the mode provides. The node acquires at
-                most eight, so at 250 Hz it takes the first eight of the
-                sixteen.
+                ``channel_selection`` need not be given with a rate: it
+                follows from the mode. Give it to take fewer channels
+                than the mode provides, or others: at 250 Hz any eight
+                of the sixteen.
 
                 On a legacy BCI Core-8 the rate is fixed in hardware, so
                 a declared rate is checked rather than applied and a
@@ -475,10 +493,21 @@ class BCICore(AmplifierSource):
             edge_id: Which edge runs this node, matched against the
                 edge process's --edge-id. None, the default, is every
                 edge; ignored when the pipeline is not distributed.
+            channel_types: What EEG channels measure where it is not
+                EEG, keyed by a type from Constants.ChannelTypes or by
+                'trigger' or 'auxiliary', e.g. ``{"emg": [6, 7]}``.
+                Channel numbers as in channel_selection. Channels not
+                named are EEG.
+            channel_count: Deprecated; the first N channels, i.e.
+                ``channel_selection=range(N)``.
             **kwargs: Additional arguments for parent AmplifierSource.
 
         Raises:
-            ValueError: If montage size and channel_count disagree.
+            ValueError: If the channel selection is not valid, names
+                more than eight channels or one the declared mode does
+                not have, or disagrees with the montage's size, or if
+                channel_types has an unknown key, names a channel twice
+                or one not acquired.
         """
         # gtec_ble is imported in start(), not here and not at module
         # scope. A core has to be *constructible* in every residency --
@@ -538,15 +567,25 @@ class BCICore(AmplifierSource):
         #: defaulted one is simply replaced by what the device reports.
         self._rate_declared = sampling_rate is not None
 
+        # The deprecated count keeps what it always did: a clamp to 1-8,
+        # and no check against the mode before connect. A selection is
+        # checked instead, below.
+        from_count = channel_selection is None and channel_count is not None
+        if from_count:
+            channel_count = max(1, min(channel_count, self.MAX_NUM_CHANNELS))
+        selection = channel_selection_of(channel_selection, channel_count)
+
         # A montage describes exactly the EEG channels, so it can supply
-        # the channel count when one was not requested explicitly.
+        # the selection when none was requested: its first channels.
         if montage is not None:
-            if channel_count is None:
-                channel_count = len(montage)
-            elif len(montage) != channel_count:
+            if selection is None:
+                selection = list(
+                    range(min(len(montage), self.MAX_NUM_CHANNELS))
+                )
+            elif len(montage) != len(selection):
                 raise ValueError(
                     f"montage has {len(montage)} labels but "
-                    f"channel_count is {channel_count}."
+                    f"channel_selection names {len(selection)} channels."
                 )
 
         # A declared gCore rate names its own channel count, and the port
@@ -558,17 +597,36 @@ class BCICore(AmplifierSource):
         # reports 4 EEG channels but 8 were requested", naming neither
         # the mode nor the rate that caused it.
         #
-        # An explicit channel_count or montage still wins: it is the more
-        # specific statement, and narrowing to fewer channels than the
-        # mode provides is legitimate.
-        if channel_count is None and self._rate_declared:
-            channel_count = GCORE_MODES.get(int(sampling_rate))
-
-        # Validate and set channel count (1-8 channels supported)
-        if channel_count is None:
-            channel_count = self.MAX_NUM_CHANNELS
-        channel_count = max(1, min(channel_count, self.MAX_NUM_CHANNELS))
-        num_eeg_channels = channel_count
+        # An explicit selection or montage still wins: it is the more
+        # specific statement, and taking fewer or other channels than
+        # the mode's first eight is legitimate. Where no rate is
+        # declared the device's channels are unknown until connect,
+        # which checks the selection against them (_resolve_channels).
+        mode = (
+            GCORE_MODES.get(int(sampling_rate))
+            if self._rate_declared
+            else None
+        )
+        if selection is None:
+            selection = list(
+                range(
+                    min(mode or self.MAX_NUM_CHANNELS, self.MAX_NUM_CHANNELS)
+                )
+            )
+        if len(selection) > self.MAX_NUM_CHANNELS:
+            raise ValueError(
+                f"channel_selection names {len(selection)} channels; this "
+                f"node acquires at most {self.MAX_NUM_CHANNELS}."
+            )
+        if mode is not None and not from_count and selection[-1] >= mode:
+            raise ValueError(
+                f"channel_selection names channel {selection[-1]}, but at "
+                f"{int(sampling_rate)} Hz the device has {mode} EEG "
+                f"channels, 0 to {mode - 1}."
+            )
+        num_eeg_channels = channel_count = len(selection)
+        channel_types = channel_types_of(channel_types)
+        check_channel_types(channel_types, selection)
 
         if sampling_rate is None:
             sampling_rate = self.SAMPLING_RATE
@@ -623,7 +681,9 @@ class BCICore(AmplifierSource):
             channel_count=channel_count,
             # Recorded so a round trip can rebuild both exactly.
             eeg_channel_count=num_eeg_channels,
+            channel_selection=selection,
             edge_id=edge_id,
+            channel_types=channel_types,
             **kwargs,
         )
 
@@ -632,6 +692,8 @@ class BCICore(AmplifierSource):
         # Store device configuration
         self._target_sn = serial
         self._num_eeg_channels = num_eeg_channels
+        #: The EEG channels acquired, 0-based among the device's own.
+        self._channel_selection = selection
 
         # Initialize device connection (will be established in start())
         self._device = None
@@ -816,12 +878,20 @@ class BCICore(AmplifierSource):
     def _discover(self) -> str:
         """Scan for a BCI Core-8 and return the device name to open.
 
+        A serial given is looked for alone. Without one, the favourite or
+        the only amplifier heard is taken: :meth:`_discover_by_favourite`.
+
         Returns:
             Name of the amplifier to connect to.
 
         Raises:
             ConnectionError: If no suitable device is discovered.
+            AmbiguousAmplifierError: If no serial was given and several
+                were heard, none of them the favourite.
         """
+        if self._target_sn is None:
+            return self._discover_by_favourite()
+
         seen: List[str] = []
         failure: Optional[Exception] = None
         started = time.monotonic()
@@ -836,14 +906,14 @@ class BCICore(AmplifierSource):
                         )
                     )
                 else:
-                    # gtec-ble caches empty results too, so one unlucky
-                    # scan would otherwise make every later attempt fail
-                    # without ever touching the radio again.
-                    ble.Amplifier.clear_device_cache()
-                    devices = list(
-                        ble.Amplifier.get_connected_devices(
-                            rescan=True, scan_timeout=self.SCANNING_TIMEOUT_S
-                        )
+                    # A fresh scan: gtec-ble caches empty results too, so
+                    # one unlucky scan would otherwise make every later
+                    # attempt fail without touching the radio again. It
+                    # listens until the serial is heard, not until any
+                    # unit is: the driver's own scan stops at the first,
+                    # and with two in range that is often the other.
+                    devices = self._scan_window(
+                        self.SCANNING_TIMEOUT_S, self._target_sn
                     )
             except Exception as exc:
                 self.log(
@@ -858,36 +928,146 @@ class BCICore(AmplifierSource):
                 devices = []
             seen = devices
 
-            if self._target_sn is not None:
-                if self._target_sn in devices:
-                    return self._target_sn
-            else:
-                # The scan returns as soon as any peripheral answers, so
-                # the list can contain unrelated BLE devices. Prefer names
-                # that look like a g.tec amplifier. A Unicorn is a g.tec
-                # amplifier of another family, so it is left out of both.
-                gtec = [d for d in devices if d.startswith(GTEC_NAME_PREFIXES)]
-                others = [
-                    d for d in devices if not d.startswith(UNICORN_NAME_PREFIX)
-                ]
-                candidates = gtec or others
-                if candidates:
-                    if len(candidates) > 1:
-                        self.log(
-                            f"Multiple BLE devices discovered {candidates}; "
-                            f"using {candidates[0]}. Pass serial=... to "
-                            f"select a specific amplifier."
-                        )
-                    return candidates[0]
+            if self._target_sn in devices:
+                return self._target_sn
 
             # No pause after the cache lookup: go straight to a real scan.
             if attempt > 0 and attempt + 1 < self.CONNECT_ATTEMPTS:
                 time.sleep(self.CONNECT_RETRY_DELAY_S)
 
-        target = self._target_sn or "BCI Core-8"
         raise ConnectionError(
-            self._discovery_failure(target, seen, failure, started)
+            self._discovery_failure(self._target_sn, seen, failure, started)
         )
+
+    def _discover_by_favourite(self) -> str:
+        """Choose the BCI Core to open when no serial was given (D-NODE-77).
+
+        The favourite -- the unit this kind opened last -- where it is
+        heard; else the only g.tec amplifier heard; else refused as
+        ambiguous. Taking whichever answered first opened a neighbour's
+        amplifier whenever two were in range.
+
+        Telling "one" from "two" takes listening. One scan misses an idle,
+        healthy amplifier about one time in sixteen, and runs of two were
+        seen (``CONNECT_ATTEMPTS``), so every scan runs before anything is
+        chosen, and what any of them heard counts. That is about 18 s, paid
+        once per unit: the unit that opens becomes the favourite, and a
+        scan ends as soon as the favourite is heard, so a start that finds
+        it costs no more than before.
+
+        Returns:
+            Name of the amplifier to connect to.
+
+        Raises:
+            AmbiguousAmplifierError: If several g.tec amplifiers were heard
+                and the favourite was not among them.
+            ConnectionError: If no g.tec amplifier was heard.
+        """
+        known = favourite.favourite(self.FAVOURITE_KIND)
+        heard: List[str] = []
+        seen: List[str] = []
+        failure: Optional[Exception] = None
+        started = time.monotonic()
+        for attempt in range(self.CONNECT_ATTEMPTS):
+            try:
+                devices = self._scan_window(self.SCANNING_TIMEOUT_S, known)
+            except Exception as exc:
+                self.log(
+                    f"BLE scan failed: {exc}",
+                    type=Constants.LogTypes.WARNING,
+                )
+                failure = exc
+                devices = []
+            for name in devices:
+                if name not in seen:
+                    seen.append(name)
+                # The native scanner lists every name shaped like a g.tec
+                # serial; these are the ones this node drives, and the
+                # favourite, which opened here whatever its prefix -- but
+                # never a Unicorn, HybridBlack's device, even remembered.
+                drives = (
+                    name.startswith(GTEC_NAME_PREFIXES) or name == known
+                ) and not name.startswith(UNICORN_NAME_PREFIX)
+                if drives and name not in heard:
+                    heard.append(name)
+
+            if known is not None and known in heard:
+                return known
+            if not heard and attempt + 1 < self.CONNECT_ATTEMPTS:
+                time.sleep(self.CONNECT_RETRY_DELAY_S)
+
+        if heard:
+            return self._choose_serial(heard)
+        raise ConnectionError(
+            self._discovery_failure("BCI Core-8", seen, failure, started)
+        )
+
+    @staticmethod
+    def _scan_window(seconds: float, until: Optional[str]) -> list:
+        """Listen for BLE amplifiers for *seconds*, or until *until* is heard.
+
+        gtec-ble's ``get_connected_devices`` returns at the first device it
+        hears, and on Windows every scan begins with an empty list, so two
+        amplifiers in range were usually reported as one: whichever
+        advertised first. This listens for the whole window instead, through
+        the driver's discovery callback, and keeps every name it was told.
+
+        The driver's own open looks the serial up in its device cache, so
+        the cache is left holding what this scan heard.
+
+        Args:
+            seconds: Longest the scan runs.
+            until: A serial whose arrival ends the scan early, or None.
+
+        Returns:
+            Every name heard, in the order first heard.
+        """
+        # Asked of a module only: a Mock standing in for gtec_ble answers
+        # every attribute, and a scan through it would hear nothing.
+        wrapper = None
+        if isinstance(ble, types.ModuleType):
+            wrapper = getattr(
+                getattr(getattr(ble, "lib", None), "gtec_ble_wrapper", None),
+                "GtecBLEWrapper",
+                None,
+            )
+        if wrapper is None:
+            # A driver without the callback surface, as a test's stand-in
+            # is: its own scan, as before.
+            ble.Amplifier.clear_device_cache()
+            return [
+                str(name)
+                for name in ble.Amplifier.get_connected_devices(
+                    rescan=True, scan_timeout=seconds
+                )
+            ]
+
+        names: List[str] = []
+        lock = threading.Lock()
+
+        def heard(devices) -> None:
+            with lock:
+                for name in devices or []:
+                    name = str(name)
+                    if name not in names:
+                        names.append(name)
+
+        wrapper.set_device_discovered_callback(heard)
+        wrapper.start_scanning()
+        try:
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                with lock:
+                    if until is not None and until in names:
+                        break
+                time.sleep(0.1)
+        finally:
+            wrapper.stop_scanning()
+        with lock:
+            found = list(names)
+        if hasattr(ble.Amplifier, "_cached_devices"):
+            ble.Amplifier._cached_devices = list(found)
+        return found
 
     def _discovery_failure(
         self,
@@ -942,8 +1122,8 @@ class BCICore(AmplifierSource):
                     f"Could not discover {target}: {tried} heard "
                     f"{amplifiers}, but not {target}. The Bluetooth "
                     f"adapter and the amplifiers it can see are working -- "
-                    f"check the serial, or leave it unset to take whichever "
-                    f"amplifier answers."
+                    f"check the serial, or leave it unset to take the one "
+                    f"opened last time, or the only one in range."
                 )
             return (
                 f"Could not discover {target}: {tried} heard "
@@ -968,6 +1148,8 @@ class BCICore(AmplifierSource):
 
         Raises:
             ConnectionError: If the device cannot be opened.
+            AmbiguousAmplifierError: If no serial was given and several
+                were heard, none of them the favourite.
         """
         # gtec_ble refuses to construct an Amplifier until the local usage
         # key is registered, so this precedes discovery as well as the
@@ -1013,6 +1195,7 @@ class BCICore(AmplifierSource):
             # this source streams from (D-ENT-98).
             self._held_serial = str(serial)
             device_probe.hold(self._held_serial)
+            self._remember_serial(self._held_serial)
             _ble_acquire()
             return
 
@@ -1037,10 +1220,9 @@ class BCICore(AmplifierSource):
             Whether the scan heard it.
         """
         try:
-            ble.Amplifier.clear_device_cache()
-            return serial in ble.Amplifier.get_connected_devices(
-                rescan=True, scan_timeout=cls.SCANNING_TIMEOUT_S
-            )
+            # Until this serial is heard, not until any unit is: see
+            # _scan_window. It leaves the driver's cache holding the result.
+            return serial in cls._scan_window(cls.SCANNING_TIMEOUT_S, serial)
         except Exception:
             # The constructor meets the same fault and reports it.
             return False
@@ -1557,21 +1739,23 @@ class BCICore(AmplifierSource):
         exg = getattr(exg, "value", exg)
         idx = [i for i, t in enumerate(types) if getattr(t, "value", t) == exg]
 
+        selection = self._channel_selection
         if idx:
             self._sample_width = len(types)
         else:
-            # Device did not report a usable map: keep the historical
-            # behaviour of taking the leading channels.
-            idx = list(range(self._num_eeg_channels))
+            # Device did not report a usable map: take the leading
+            # channels as EEG, as always, and the selected ones of them.
+            idx = list(range(selection[-1] + 1))
             self._sample_width = len(types) or None
 
-        if len(idx) < self._num_eeg_channels:
+        if selection[-1] >= len(idx):
             raise ConnectionError(
-                f"Amplifier reports {len(idx)} EEG channels but "
-                f"{self._num_eeg_channels} were requested."
+                f"Amplifier reports {len(idx)} EEG channels, 0 to "
+                f"{len(idx) - 1}, but channel_selection names channel "
+                f"{selection[-1]}."
             )
 
-        self._eeg_idx = np.asarray(idx[: self._num_eeg_channels], dtype=int)
+        self._eeg_idx = np.asarray([idx[i] for i in selection], dtype=int)
 
         # The device counter and the validity flag serve different jobs.
         #
@@ -1675,37 +1859,44 @@ class BCICore(AmplifierSource):
         # Describe the EEG channels so downstream nodes need not infer
         # meaning from channel position.
         #
-        # An explicit montage always wins. Failing that, an eight-channel
-        # acquisition is the device's own headset and gets the montage it
-        # ships with -- see DEFAULT_MONTAGE_8, which also records why this
-        # is not applied to any other channel count.
+        # An explicit montage always wins. Failing that, an acquisition
+        # of the first eight channels is the device's own headset and
+        # gets the montage it ships with -- see DEFAULT_MONTAGE_8, which
+        # also records why this is not applied to any other channel
+        # count. Any other eight, say 8-15 of a gCore's sixteen, would
+        # wear names of electrodes they are not.
         eeg = port_context_out[PORT_OUT]
         n_eeg = self._num_eeg_channels
+        selection = self._channel_selection
         montage = self._montage
-        if montage is None and n_eeg == len(self.DEFAULT_MONTAGE_8):
+        headset = list(range(len(self.DEFAULT_MONTAGE_8)))
+        if montage is None and selection == headset:
             # Built through Montage rather than used as a bare list, so
             # the electrode names are normalised and the 10-20 system is
             # derived exactly as it is for an authored montage. A default
             # that skipped that would be the one montage in the package
             # whose labels no lookup could resolve.
             montage = Montage(list(self.DEFAULT_MONTAGE_8))
-        roles = [Constants.ChannelRoles.SIGNAL] * n_eeg
         labels = None if montage is None else list(montage.labels)[:n_eeg]
         system = None if montage is None else montage.system
 
         # The timeline channels are new, so labelling them renames
         # nothing. They must be labelled: without names, a consumer can
         # only find them by position, which is what roles exist to avoid.
-        roles += [
+        appended = [
             Constants.ChannelRoles.INDEX,
             Constants.ChannelRoles.QUALITY,
             Constants.ChannelRoles.TIMESTAMP,
         ]
         if labels is None:
-            labels = channels.labels_of({Constants.Keys.CHANNEL_COUNT: n_eeg})
+            # Named for the device's channels, not the positions: with
+            # channel_selection=[1, 3] the columns are Ch02 and Ch04.
+            labels = [f"Ch{i + 1:02d}" for i in selection]
         labels = labels + list(self.TIMELINE_LABELS)
 
-        eeg.update(channels.describe(roles, labels, system))
+        # The EEG channels take their roles and types from
+        # channel_types (AmplifierSource.channel_description).
+        eeg.update(self.channel_description(n_eeg, appended, labels, system))
         apply_channel_units(eeg, self.channel_units())
 
         # The master-timeline claim itself is made by AmplifierSource,

@@ -3,9 +3,9 @@
 [![Powered by g.tec](https://img.shields.io/badge/powered_by-g.tec-003e6b)](http://gtec.at)
 [![PyPI](https://img.shields.io/pypi/v/gpype.svg?label=version&color=003e6b)](https://pypi.org/project/gpype/)
 [![Python](https://img.shields.io/pypi/pyversions/gpype.svg?color=003e6b)](https://pypi.org/project/gpype/)
-![Tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgtec-medical-engineering%2Fgpype%2Fbadges%2Ftests.json)
-![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgtec-medical-engineering%2Fgpype%2Fbadges%2Fcoverage.json)
-[![License](https://img.shields.io/badge/license-GNCL-003e6b)](https://github.com/gtec-medical-engineering/gpype/blob/main/LICENSE-GNCL.txt)
+![Tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgtec-neurotechnology%2Fgpype%2Fbadges%2Ftests.json)
+![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgtec-neurotechnology%2Fgpype%2Fbadges%2Fcoverage.json)
+[![License](https://img.shields.io/badge/license-GNCL-003e6b)](https://github.com/gtec-neurotechnology/gpype/blob/main/LICENSE-GNCL.txt)
 [![Documentation](https://img.shields.io/badge/doc-gpype.gtec.at-003e6b)](https://gpype.gtec.at/)
 
 g.Pype is a Python Software Development Kit (SDK) for building neuroscience and Brain-Computer Interface (BCI) applications. It is designed to be simple to use, with a clear and well-documented coding interface with many examples that help you get started quickly. It provides essential building blocks that can be combined and adapted to your needs, while remaining open to integration with other Python packages. g.Pype runs pipelines in real time or offline over a recording, on Windows, macOS and Linux.
@@ -17,7 +17,7 @@ Install `gpype` and clone the GitHub repository:
 
 ```shell
 pip install "gpype[all]"
-git clone https://github.com/gtec-medical-engineering/gpype.git
+git clone https://github.com/gtec-neurotechnology/gpype.git
 ```
 
 g.Pype supports Python 3.10 to 3.14. On Windows with Python 3.13 or 3.14, `gpype[all]` leaves out EDF support, because its package, pyedflib, publishes no wheel there; `pip install "gpype[formats]"` adds it where Microsoft C++ Build Tools are installed.
@@ -40,4 +40,4 @@ Linux means x86_64: g.Pype publishes no wheel for ARM Linux. Any other device co
 Full documentation is available at [gpype.gtec.at](https://gpype.gtec.at).
 
 # License
-`gpype` is licensed under the **g.tec Non-Commercial License (GNCL)**. See the [LICENSE](https://github.com/gtec-medical-engineering/gpype/blob/main/LICENSE-GNCL.txt) file for details.
+`gpype` is licensed under the **g.tec Non-Commercial License (GNCL)**. See the [LICENSE](https://github.com/gtec-neurotechnology/gpype/blob/main/LICENSE-GNCL.txt) file for details.

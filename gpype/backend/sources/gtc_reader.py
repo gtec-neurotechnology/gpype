@@ -37,10 +37,12 @@ WHOLE_RECORDING = 0xFFFFFFFF
 
 #: GTC channel types mapped onto g.Pype channel roles. GTC's `CHAN`
 #: carries a per-channel *type*; g.Pype's roles say how a channel must be
-#: treated, which is the same question. An unrecognised type is read as
-#: signal -- the format's own default reading for a data channel -- and
-#: logged, rather than silently excluded from filtering. To be confirmed
-#: against the real package's vocabulary.
+#: treated, which is the same question. A type from
+#: Constants.ChannelTypes is a signal channel of that type. Any other is
+#: read as signal -- the format's own default reading for a data channel
+#: -- and logged, rather than silently excluded from filtering. A signal
+#: channel keeps its type (D-NODE-97). To be confirmed against the real
+#: package's vocabulary.
 _ROLE_OF_TYPE = {
     "signal": Constants.ChannelRoles.SIGNAL,
     "eeg": Constants.ChannelRoles.SIGNAL,
@@ -337,6 +339,23 @@ class GtcReader(BatchSource):
             ],
         }
 
+        # A signal channel keeps the type it is declared with; "signal"
+        # says no more than the role does.
+        signal = Constants.ChannelRoles.SIGNAL
+        types = [
+            (
+                selection.read_type(getattr(ch, "type", None))
+                if role == signal
+                else None
+            )
+            for ch, role in zip(
+                described, context[Constants.Keys.CHANNEL_ROLES]
+            )
+        ]
+        types = [None if kind == signal else kind for kind in types]
+        if any(types):
+            context[Constants.Keys.CHANNEL_TYPES] = types
+
         units = [getattr(ch, "unit", None) for ch in described]
         if any(unit is not None for unit in units):
             context[Constants.Keys.CHANNEL_UNITS] = [
@@ -524,10 +543,12 @@ class GtcReader(BatchSource):
         role = _ROLE_OF_TYPE.get(str(declared).lower())
         if role is not None:
             return role
+        if str(declared).lower() in selection.VALID_TYPES:
+            return Constants.ChannelRoles.SIGNAL
         self.log(
             f"Channel type '{declared}' is not one g.Pype knows, and is "
-            f"treated as a signal channel -- so filters and spatial "
-            f"operations will include it.",
+            f"treated as a signal channel of that type -- so filters "
+            f"will include it.",
             type=Constants.LogTypes.WARNING,
         )
         return Constants.ChannelRoles.SIGNAL

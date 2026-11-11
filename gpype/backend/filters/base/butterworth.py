@@ -5,6 +5,7 @@ from scipy.signal import butter, sosfilt, sosfilt_zi, sosfiltfilt, tf2sos
 
 from ....common._private import channels
 from ....common.constants import Constants
+from ...core._private.controllable import controllable
 from ...core.io_node import IONode
 
 #: Default input port identifier
@@ -19,6 +20,15 @@ class Butterworth(IONode):
     Implements a Butterworth digital filter using second-order sections for
     numerical stability. Supports lowpass, highpass, bandpass, and bandstop
     filtering with configurable order and maintains state for streaming data.
+
+    The control ``bypass`` passes the input through unfiltered while the
+    pipeline runs. The filter keeps filtering underneath, so re-engaging
+    it continues as if it had never been bypassed. What a bypass cannot
+    hide: switching makes the output jump once between the filtered and
+    the unfiltered signal (re-engaging a highpass removes the DC offset in
+    one frame), and shifts it by the filter's delay. Choosing between two
+    filters takes two controls, so for one frame both or neither may be
+    engaged.
     """
 
     #: Default filter order for Butterworth filters
@@ -52,6 +62,9 @@ class Butterworth(IONode):
             ORDER = "order"
             #: Causal or zero-phase filtering
             PHASE = "phase"
+            #: Whether the input passes unfiltered, until a control
+            #: changes it
+            BYPASS = "bypass"
 
     def __init__(
         self,
@@ -59,6 +72,7 @@ class Butterworth(IONode):
         btype: str,
         order: int = None,
         phase: str = None,
+        bypass: bool = False,
         **kwargs,
     ):
         """Initialize the Butterworth filter with specified parameters.
@@ -74,11 +88,15 @@ class Butterworth(IONode):
                 backwards, leaving no group delay at any frequency --
                 which needs every sample, so it runs in a batch pipeline
                 and is refused in a realtime one.
+            bypass: Pass the input through unfiltered, until the control
+                ``bypass`` changes it. A change lasts across a restart,
+                as every control's does.
             **kwargs: Additional arguments passed to parent IONode class.
 
         Raises:
             ValueError: If fn is not a list, btype is invalid, order <= 0,
-                or phase is not one of PHASE_CHOICES.
+                phase is not one of PHASE_CHOICES, or bypass is not a
+                bool.
         """
         # Validate cutoff frequencies
         if type(fn) is not list:
@@ -105,11 +123,70 @@ class Butterworth(IONode):
                 f"{', '.join(repr(p) for p in self.PHASE_CHOICES)}; "
                 f"got {phase!r}."
             )
+        self._check_bypass(bypass)
 
         # Initialize parent class with filter configuration
         super().__init__(
-            fn=fn, btype=btype, order=order, phase=phase, **kwargs
+            fn=fn,
+            btype=btype,
+            order=order,
+            phase=phase,
+            bypass=bypass,
+            **kwargs,
         )
+
+        # The live state. The configuration is read-only and holds the
+        # value the filter was built with; set_control rebinds this name.
+        self._bypass = self.config[self.Configuration.Keys.BYPASS]
+
+    @staticmethod
+    def _check_bypass(value) -> None:
+        """Refuse anything but a bool.
+
+        Args:
+            value: The value given for ``bypass``.
+
+        Raises:
+            ValueError: If value is not a bool. ``bool("false")`` is
+                True, so a string is refused rather than converted.
+        """
+        if not isinstance(value, bool):
+            raise ValueError(
+                f"bypass must be True or False, got {value!r} "
+                f"({type(value).__name__})."
+            )
+
+    @controllable
+    def get_control(self) -> dict:
+        """Report whether the filter is bypassed.
+
+        Returns:
+            ``bypass`` as it stands.
+        """
+        return {"bypass": self._bypass}
+
+    @controllable
+    def set_control(self, arg: dict) -> dict:
+        """Bypass the filter, or engage it again, while the pipeline runs.
+
+        Takes effect on the next frame. Works before ``start()`` too,
+        and lasts across a restart; the configuration keeps the value
+        the filter was built with.
+
+        Args:
+            arg: The whole resulting state; the framework merges before
+                calling, so ``bypass`` is present.
+
+        Returns:
+            The state in force.
+
+        Raises:
+            ValueError: If ``bypass`` is not a bool.
+        """
+        value = arg["bypass"]
+        self._check_bypass(value)
+        self._bypass = value
+        return self.get_control()
 
     def setup(
         self, data: dict[str, np.ndarray], port_context_in: dict[str, dict]
@@ -238,7 +315,8 @@ class Butterworth(IONode):
                 Input should be 2D array (samples x channels).
 
         Returns:
-            Dictionary with filtered data under key PORT_OUT.
+            Dictionary with filtered data under key PORT_OUT, or the
+            input unchanged while bypassed.
 
         Raises:
             ValueError: If input data is not 2D array.
@@ -257,7 +335,8 @@ class Butterworth(IONode):
             self._z = self._z * operated[0, :]
             self._primed = True
 
-        # Apply filter with state preservation
+        # Apply filter with state preservation. It runs while bypassed
+        # too, so its state is current when it is engaged again.
         data_out, self._z = sosfilt(
             sos=self._sos,
             x=operated,
@@ -265,6 +344,8 @@ class Butterworth(IONode):
             zi=self._z,  # Filter along time axis
         )
 
+        if self._bypass:
+            return {PORT_OUT: data_in}
         return {PORT_OUT: self._split.merge(data_in, data_out)}
 
     def process(self, data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -285,7 +366,8 @@ class Butterworth(IONode):
             data: The complete recording, under key PORT_IN.
 
         Returns:
-            The filtered recording under key PORT_OUT.
+            The filtered recording under key PORT_OUT, or the recording
+            unchanged while bypassed.
 
         Raises:
             ValueError: If the recording is too short for the filter's
@@ -315,6 +397,13 @@ class Butterworth(IONode):
                 f"{self.config[self.Configuration.Keys.ORDER]}; this "
                 f"recording has {operated.shape[0]}."
             )
+
+        # Checked first, so whether a document runs does not depend on
+        # where a control starts. Zero-phase filtering keeps no state
+        # between calls, so there is nothing to keep current while
+        # bypassed.
+        if self._bypass:
+            return {PORT_OUT: data_in}
 
         data_out = sosfiltfilt(sos=self._sos, x=operated, axis=0)
         return {PORT_OUT: self._split.merge(data_in, data_out)}

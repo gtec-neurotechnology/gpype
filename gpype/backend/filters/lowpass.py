@@ -25,6 +25,7 @@ class Lowpass(Butterworth):
         f_c: float,
         order: int = None,
         phase: str = None,
+        bypass: bool = False,
         **kwargs,
     ):
         """Initialize the lowpass filter with cutoff frequency.
@@ -37,6 +38,9 @@ class Lowpass(Butterworth):
                 forwards and backwards, leaving no group delay --
                 which needs the whole recording, so it runs in a
                 batch pipeline and is refused in a realtime one.
+            bypass: Pass the input through unfiltered, until the
+                control ``bypass`` changes it. A change lasts across
+                a restart, as every control's does.
             **kwargs: Additional arguments passed to parent Butterworth class.
 
         Raises:
@@ -59,5 +63,11 @@ class Lowpass(Butterworth):
 
         # Initialize parent Butterworth filter with lowpass configuration
         super().__init__(
-            fn=fn, f_c=f_c, btype=btype, order=order, phase=phase, **kwargs
+            fn=fn,
+            f_c=f_c,
+            btype=btype,
+            order=order,
+            phase=phase,
+            bypass=bypass,
+            **kwargs,
         )

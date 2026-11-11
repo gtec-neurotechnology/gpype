@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import ast
+import math
 import re
+from functools import reduce
 from typing import Optional
 
 import numpy as np
-from sympy import Function, Symbol, lambdify
-from sympy.parsing.sympy_parser import parse_expr, standard_transformations
 
 from ...common.constants import Constants
 from ..core.i_port import IPort
@@ -16,9 +16,6 @@ from ..core.io_node import IONode
 PORT_IN = Constants.Defaults.PORT_IN
 #: Default output port identifier
 PORT_OUT = Constants.Defaults.PORT_OUT
-
-#: Custom SymPy function for matrix multiplication
-matmul = Function("matmul")
 
 #: The alias substituted for the ``in`` keyword, which is not a legal
 #: Python identifier. Permitted by name because the gate otherwise
@@ -60,39 +57,216 @@ _ALLOWED_NODES = (
 )
 
 
-def _reject_unsafe(expression: str, original: str) -> None:
-    """Refuse an expression that is not plain arithmetic.
+def _weak(value):
+    """A NumPy scalar as a Python number, an array as it is.
 
-    ``parse_expr`` is not a sandbox, and SymPy does not claim it is:
-    :func:`sympy.parsing.sympy_parser.eval_expr` is literally
-    ``eval(code, global_dict, local_dict)``. Two things follow, both
-    measured rather than assumed:
+    A NumPy scalar decides the type of what it meets: a float32 input
+    times ``np.float64(2)`` is float64. A Python number leaves the type
+    to the input, as a literal in the expression does.
+    """
+    if np.ndim(value) == 0:
+        return np.asarray(value).item()
+    return value
 
-    * **Attribute access on a literal evaluates.** ``().__class__``
-      returns the real ``tuple`` type, which is the first rung of the
-      ``__subclasses__()`` ladder to arbitrary code. Emptying the
-      namespace does not help, because no name is looked up.
-    * **Some builtins resolve.** ``__import__('os')`` returns the ``os``
-      module, one attribute short of ``os.system``.
 
-    Neither needs a code bundle or an unusual module name: an
-    ``Equation`` is an ordinary node and its expression is an ordinary
-    string parameter. So a document from an untrusted author is code
-    unless something refuses it, and refusing it syntactically is what
-    works -- restricting the namespace does not.
+def _log(x, base=None):
+    """``log(x)``, or ``log(x, base)``: the logarithm to that base."""
+    if base is None:
+        return np.log(x)
+    return np.true_divide(np.log(x), _weak(np.log(base)))
 
-    The maths is untouched: what a user writes in an expression is
-    names, numbers, operators and function calls, all of which are
-    allowed.
+
+def _root(x, n):
+    """The real ``n``-th root: negative for a negative ``x`` and odd ``n``.
+
+    NaN for a negative ``x`` and any other ``n``, as ``x**(1/n)`` is.
+    """
+    magnitude = np.power(np.abs(x), _weak(np.true_divide(1.0, n)))
+    odd = np.equal(np.mod(n, 2.0), 1.0)
+    negative = np.where(odd, np.negative(magnitude), np.nan)
+    return np.where(np.greater_equal(x, 0.0), magnitude, negative)
+
+
+def _sinc(x):
+    """``sin(x)/x``, and 1 at 0; NumPy's ``sinc`` is of ``pi*x``."""
+    return np.sinc(np.true_divide(x, np.pi))
+
+
+def _heaviside(x, at_zero=0.5):
+    """0 below zero, 1 above, and ``at_zero`` at it."""
+    return np.heaviside(x, at_zero)
+
+
+def _minimum(*values):
+    """The element-wise minimum of any number of values."""
+    return reduce(np.minimum, values)
+
+
+def _maximum(*values):
+    """The element-wise maximum of any number of values."""
+    return reduce(np.maximum, values)
+
+
+def _truth(holds, operands):
+    """1.0 where ``holds``, 0.0 elsewhere, in the operands' float type.
+
+    NumPy's booleans would not do as numbers: ``True + True`` is True,
+    and ``-True`` raises.
+    """
+    kinds = {
+        operand.dtype
+        for operand in operands
+        if isinstance(operand, (np.ndarray, np.generic))
+    }
+    return np.asarray(holds).astype(np.result_type(*kinds, 0.0))
+
+
+def _all_of(*values):
+    """``a and b and ...``, element-wise: 1.0 where every one holds."""
+    return _truth(reduce(np.logical_and, values), values)
+
+
+def _any_of(*values):
+    """``a or b or ...``, element-wise: 1.0 where any one holds."""
+    return _truth(reduce(np.logical_or, values), values)
+
+
+def _chained(comparisons: list):
+    """``a < b <= c``, element-wise: 1.0 where every comparison holds."""
+
+    def compare(*operands):
+        holds = reduce(
+            np.logical_and,
+            (
+                comparison(left, right)
+                for comparison, left, right in zip(
+                    comparisons, operands, operands[1:]
+                )
+            ),
+        )
+        return _truth(holds, operands)
+
+    return compare
+
+
+#: Functions an expression may call, with the NumPy function computing
+#: each and the fewest and most arguments it takes (None: any number).
+#: Element-wise maths only; anything else is refused. The names are
+#: SymPy's, which expressions were written in before D-NODE-85, and so
+#: are the meanings, except that ``cbrt`` and ``root`` are real roots.
+_FUNCTIONS = {
+    "sin": (np.sin, 1, 1),
+    "cos": (np.cos, 1, 1),
+    "tan": (np.tan, 1, 1),
+    "asin": (np.arcsin, 1, 1),
+    "acos": (np.arccos, 1, 1),
+    "atan": (np.arctan, 1, 1),
+    "atan2": (np.arctan2, 2, 2),
+    "sinh": (np.sinh, 1, 1),
+    "cosh": (np.cosh, 1, 1),
+    "tanh": (np.tanh, 1, 1),
+    "asinh": (np.arcsinh, 1, 1),
+    "acosh": (np.arccosh, 1, 1),
+    "atanh": (np.arctanh, 1, 1),
+    "exp": (np.exp, 1, 1),
+    "log": (_log, 1, 2),
+    "log10": (np.log10, 1, 1),
+    "log2": (np.log2, 1, 1),
+    "sqrt": (np.sqrt, 1, 1),
+    "cbrt": (np.cbrt, 1, 1),
+    "root": (_root, 2, 2),
+    "Abs": (np.abs, 1, 1),
+    "abs": (np.abs, 1, 1),
+    "sign": (np.sign, 1, 1),
+    "floor": (np.floor, 1, 1),
+    "ceiling": (np.ceil, 1, 1),
+    "Min": (_minimum, 1, None),
+    "Max": (_maximum, 1, None),
+    "clip": (np.clip, 3, 3),
+    "hypot": (np.hypot, 2, 2),
+    "sinc": (_sinc, 1, 1),
+    "Heaviside": (_heaviside, 1, 2),
+    "Mod": (np.mod, 2, 2),
+    "matmul": (np.matmul, 2, 2),
+}
+
+#: The names an expression may call.
+_ALLOWED_CALLS = frozenset(_FUNCTIONS)
+
+#: What each operator computes. A comparison, ``and`` and ``or`` give 1.0
+#: where they hold and 0.0 elsewhere, element-wise (:func:`_truth`).
+_OPERATORS = {
+    ast.Add: np.add,
+    ast.Sub: np.subtract,
+    ast.Mult: np.multiply,
+    ast.Div: np.true_divide,
+    ast.Pow: np.power,
+    ast.Mod: np.mod,
+    ast.FloorDiv: np.floor_divide,
+    ast.MatMult: np.matmul,
+    ast.UAdd: np.positive,
+    ast.USub: np.negative,
+    ast.Eq: np.equal,
+    ast.NotEq: np.not_equal,
+    ast.Lt: np.less,
+    ast.LtE: np.less_equal,
+    ast.Gt: np.greater,
+    ast.GtE: np.greater_equal,
+    ast.And: _all_of,
+    ast.Or: _any_of,
+}
+
+#: The longest expression accepted, in characters. A plot or an equation
+#: is one line; this refuses only text built to exhaust the parser.
+_MAX_LENGTH = 4096
+
+#: Names that stand for numbers rather than inputs, and their values.
+_CONSTANTS = {"pi": math.pi, "E": math.e}
+
+
+def _reject_unsafe(expression: str, original: str) -> ast.Expression:
+    """Refuse an expression that is not plain arithmetic, and parse it.
+
+    An expression used to be handed to SymPy's ``parse_expr``, which is
+    ``eval``: attribute access on a literal reached ``tuple`` and from
+    there arbitrary code, ``__import__('os')`` resolved, and SymPy
+    computed with the numbers it found, so ``x + 9**9**9`` never
+    finished. Since D-NODE-85 nothing reaches ``eval`` or SymPy:
+    :func:`_compile_arithmetic` turns the tree this returns into NumPy
+    calls, and knows only what this check allows. The check stays the
+    definition of an expression, and gives each refusal its message:
+    names, real numbers, operators, comparisons, and calls of
+    ``_ALLOWED_CALLS``, in at most ``_MAX_LENGTH`` characters.
 
     Args:
-        expression: The expression to check, after the ``in`` and ``@``
-            substitutions, so it parses as Python.
+        expression: The expression to check, after the ``in``
+            substitution, so it parses as Python.
         original: What the author wrote, for the error message.
+
+    Returns:
+        The syntax tree of ``expression``.
 
     Raises:
         ValueError: If the expression contains anything but arithmetic.
     """
+    if len(original) > _MAX_LENGTH:
+        raise ValueError(
+            f"expression {original[:40]!r}... is longer than "
+            f"{_MAX_LENGTH} characters, which is refused."
+        )
+    try:
+        return _check(expression, original)
+    # Python's parser gives up on deep nesting with either, depending on
+    # its version and on brackets.
+    except (RecursionError, MemoryError) as e:
+        raise ValueError(
+            f"expression {original[:40]!r}... is nested too deeply, "
+            f"which is refused."
+        ) from e
+
+
+def _check(expression: str, original: str) -> ast.Expression:
+    """The checks of :func:`_reject_unsafe`; parsing may recurse deeply."""
     try:
         tree = ast.parse(expression, mode="eval")
     except SyntaxError as e:
@@ -113,13 +287,14 @@ def _reject_unsafe(expression: str, original: str) -> None:
 
         # A string has no meaning in a numeric expression, and it is what
         # every reachable escape needs as its payload.
-        if isinstance(node, ast.Constant) and not isinstance(
-            node.value, (int, float, complex)
+        if isinstance(node, ast.Constant) and (
+            isinstance(node.value, bool)
+            or not isinstance(node.value, (int, float))
         ):
             raise ValueError(
                 f"expression {original!r} contains a "
-                f"{type(node.value).__name__} literal. Only numbers are "
-                f"allowed."
+                f"{type(node.value).__name__} literal. Only real numbers "
+                f"are allowed."
             )
 
         # Dunders are how the interpreter is addressed: __import__,
@@ -140,14 +315,210 @@ def _reject_unsafe(expression: str, original: str) -> None:
                 f"expression {original!r} calls something other than a "
                 f"named function, which is refused."
             )
+        if isinstance(node, ast.Call) and node.func.id not in _ALLOWED_CALLS:
+            raise ValueError(
+                f"expression {original!r} calls {node.func.id!r}, which "
+                f"is not one of the element-wise maths functions an "
+                f"expression may use: "
+                f"{', '.join(sorted(_ALLOWED_CALLS))}."
+            )
+    return tree
+
+
+#: The kinds of step a compiled expression takes.
+_NUMBER, _INPUT, _APPLY = range(3)
+
+
+class _Arithmetic:
+    """A checked expression, compiled to a sequence of NumPy calls.
+
+    Called with the inputs, in the order of the names
+    :func:`_compile_arithmetic` returned with it, it computes the
+    expression. The steps run on a stack rather than by recursion, so
+    a sum of hundreds of channels runs as a short one does.
+    """
+
+    __slots__ = ("_steps",)
+
+    def __init__(self, steps: list):
+        self._steps = tuple(steps)
+
+    def __call__(self, *inputs):
+        stack = []
+        for kind, item, count in self._steps:
+            if kind == _NUMBER:
+                stack.append(item)
+            elif kind == _INPUT:
+                stack.append(inputs[item])
+            else:
+                start = len(stack) - count
+                arguments = stack[start:]
+                del stack[start:]
+                stack.append(item(*arguments))
+        return stack[0]
+
+
+def _operands(node: ast.AST) -> list:
+    """The nodes whose values an operation takes, in order."""
+    if isinstance(node, ast.BinOp):
+        return [node.left, node.right]
+    if isinstance(node, ast.UnaryOp):
+        return [node.operand]
+    if isinstance(node, ast.Call):
+        return list(node.args)
+    if isinstance(node, ast.Compare):
+        return [node.left, *node.comparators]
+    if isinstance(node, ast.BoolOp):
+        return list(node.values)
+    return []
+
+
+def _operation(node: ast.AST, original: str) -> tuple:
+    """What an operation computes, and how many operands it takes."""
+    if isinstance(node, ast.Call):
+        name = node.func.id
+        function, fewest, most = _FUNCTIONS[name]
+        count = len(node.args)
+        if count < fewest or (most is not None and count > most):
+            if most is None:
+                takes = f"at least {fewest}"
+            elif most == fewest:
+                takes = f"{fewest}"
+            else:
+                takes = f"{fewest} or {most}"
+            raise ValueError(
+                f"expression {original!r} calls {name} with {count} "
+                f"argument(s); it takes {takes}."
+            )
+        return function, count
+    if isinstance(node, ast.Compare):
+        comparisons = [_OPERATORS[type(op)] for op in node.ops]
+        return _chained(comparisons), len(comparisons) + 1
+    return _OPERATORS[type(node.op)], len(_operands(node))
+
+
+def _fold(function, numbers: list, original: str):
+    """Compute an operation on numbers alone, once, in float64.
+
+    Floats overflow to inf rather than grow, so no number an expression
+    holds can take long. The result is a Python number, see
+    :func:`_weak`.
+    """
+    with np.errstate(all="ignore"):
+        try:
+            value = np.asarray(function(*numbers), dtype=np.float64)
+        except (ArithmeticError, TypeError, ValueError) as e:
+            raise ValueError(
+                f"expression {original!r} holds a part made of numbers "
+                f"alone that cannot be computed: {e}"
+            ) from e
+    return _weak(value)
+
+
+def _compile_arithmetic(expression: str) -> tuple:
+    """Check an expression and compile it for NumPy (D-NODE-85).
+
+    The one way an ``Equation`` expression or a ``TriggerScope`` plot is
+    read. Nothing reaches ``eval`` or SymPy: the checked syntax tree
+    becomes a sequence of NumPy calls. Numbers are floats, and every name
+    but ``pi`` and ``E`` is an input, ``in`` included. A part made of
+    numbers alone is computed once, here; NumPy computes the rest each
+    time the expression runs.
+
+    Args:
+        expression: What the author wrote.
+
+    Returns:
+        ``(function, names)``: the compiled expression, and its inputs,
+        sorted by name, in the order the function takes them.
+
+    Raises:
+        ValueError: If the expression is refused by :func:`_reject_unsafe`,
+            uses a name both as a function and as a value, calls a
+            function with the wrong number of arguments, holds an integer
+            no float can, or holds a part made of numbers alone that
+            NumPy cannot compute.
+    """
+    # "in" is a Python keyword, so it cannot survive the parser as itself.
+    replaced = re.sub(r"\bin\b", _IN_ALIAS, expression)
+    tree = _reject_unsafe(replaced, expression)
+
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    functions = {node.func.id for node in calls}
+    called = {id(node.func) for node in calls}
+    values = {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and id(node) not in called
+    }
+    if values & functions:
+        raise ValueError(
+            f"expression {expression!r} uses "
+            f"{', '.join(sorted(values & functions))} both as a function "
+            f"and as a value, which is refused."
+        )
+
+    def port(name: str) -> str:
+        return PORT_IN if name == _IN_ALIAS else name
+
+    names = sorted({port(name) for name in values if name not in _CONSTANTS})
+    position = {name: i for i, name in enumerate(names)}
+
+    steps: list = []
+    # One entry per value the steps so far leave: the step its own steps
+    # begin at, and its number if it is made of numbers alone.
+    produced: list = []
+    variable = object()
+
+    def number(value: float) -> None:
+        produced.append((len(steps), value))
+        steps.append((_NUMBER, value, 0))
+
+    # Post-order, without recursion: a node is visited once before its
+    # operands and once after them.
+    pending = [(tree.body, False)]
+    while pending:
+        node, ready = pending.pop()
+        if not ready:
+            pending.append((node, True))
+            children = reversed(_operands(node))
+            pending.extend((child, False) for child in children)
+        elif isinstance(node, ast.Constant):
+            try:
+                number(float(node.value))
+            except OverflowError as e:
+                raise ValueError(
+                    f"expression {expression!r} contains a number too "
+                    f"large for a float."
+                ) from e
+        elif isinstance(node, ast.Name) and node.id in _CONSTANTS:
+            number(_CONSTANTS[node.id])
+        elif isinstance(node, ast.Name):
+            produced.append((len(steps), variable))
+            steps.append((_INPUT, position[port(node.id)], 0))
+        else:
+            function, count = _operation(node, expression)
+            split = len(produced) - count
+            operands = produced[split:]
+            del produced[split:]
+            start = operands[0][0]
+            if all(value is not variable for _, value in operands):
+                value = _fold(function, [v for _, v in operands], expression)
+                del steps[start:]
+                produced.append((start, value))
+                steps.append((_NUMBER, value, 0))
+            else:
+                produced.append((start, variable))
+                steps.append((_APPLY, function, count))
+    return _Arithmetic(steps), names
 
 
 class Equation(IONode):
     """Mathematical expression evaluation node for data transformation.
 
-    Applies custom mathematical expressions to input data using SymPy.
-    Automatically creates input ports from expression variables and compiles
-    to optimized NumPy functions. Handles 'in' keyword via internal aliasing.
+    Applies an arithmetic expression to its inputs, computed with NumPy in
+    floating point. Every name in the expression but ``pi`` and ``E`` is
+    an input port, ``in`` included.
 
     The output records no unit unless ``unit`` names one: an expression
     can square, divide or mix its inputs, and nothing here can tell which.
@@ -180,21 +551,22 @@ class Equation(IONode):
     def __init__(self, expression: str, unit: Optional[str] = None, **kwargs):
         """Initialize Equation node with mathematical expression.
 
-        Parses expression using SymPy, extracts variables to create input
-        ports, and compiles to optimized NumPy function.
+        Checks the expression, creates an input port for each name in it,
+        and compiles it to NumPy calls.
 
         Args:
-            expression: Mathematical expression string. Must be valid SymPy
-                expression. Variables become input port names. 'in' keyword
-                handled via internal aliasing.
+            expression: Arithmetic over the inputs, computed in floating
+                point: names, real numbers, operators and element-wise
+                maths functions such as ``sin``, ``log10`` or ``clip``.
+                Every name but ``pi`` and ``E`` becomes an input port. A
+                comparison is 1.0 where it holds and 0.0 elsewhere.
             unit: Physical unit of every output channel, e.g. ``"uV"``.
                 None records no unit.
             **kwargs: Additional configuration parameters for IONode.
 
         Raises:
-            ValueError: If expression is None or empty, or unit is not a
-                non-empty string.
-            SymPy parsing errors: If expression cannot be parsed.
+            ValueError: If expression is None or empty, is not
+                arithmetic of that kind, or unit is not a non-empty string.
         """
         # Validate that expression is provided
         if expression is None:
@@ -206,44 +578,16 @@ class Equation(IONode):
                 )
             kwargs.setdefault(self.Configuration.OptionalKeys.UNIT, unit)
 
-        # Handle Python keyword 'in' by replacing with internal alias
-        # This allows users to use 'in' as a variable name in expressions
-        replaced_expr = re.sub(r"\bin\b", "__in_alias__", expression)
+        # Checked and compiled to NumPy calls: nothing reaches eval or
+        # SymPy, and a part made of numbers alone is computed once, in
+        # floats (D-NODE-85).
+        func, port_names = _compile_arithmetic(expression)
 
-        # Handle matrix multiplication operator '@' by replacing with matmul()
-        # This allows users to use Python's @ operator for matrix operations
-        replaced_expr = re.sub(
-            r"(\w+)\s*@\s*(\w+)", r"matmul(\1, \2)", replaced_expr
-        )
-
-        # Create symbol mapping for the 'in' keyword alias and matmul function
-        local_dict = {
-            "__in_alias__": Symbol("in"),
-            "matmul": matmul,
-        }
-
-        # Refuse anything that is not arithmetic BEFORE handing it to
-        # SymPy, because parse_expr evaluates what it is given.
-        _reject_unsafe(replaced_expr, expression)
-
-        # Parse the mathematical expression using SymPy
-        expr = parse_expr(
-            replaced_expr,
-            local_dict=local_dict,
-            transformations=standard_transformations,
-        )
-
-        # Extract all variables from the expression and sort for consistency
-        vars = sorted(expr.free_symbols, key=lambda s: s.name)
-
-        #: Compiled NumPy function from SymPy expression
-        # Include custom mapping for matmul to numpy.matmul
-        self._func = lambdify(
-            vars, expr, modules=[{"matmul": np.matmul}, "numpy"]
-        )
+        #: The expression, as a function of the inputs in port order
+        self._func = func
 
         #: Ordered list of input port names from expression variables
-        self._port_names = [str(var) for var in vars]
+        self._port_names = port_names
 
         # Create input ports for each variable in the expression
         input_ports = [
